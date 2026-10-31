@@ -42,13 +42,47 @@ def is_allowed(event: P2ImMessageReceiveV1, config: dict) -> bool:
     return False
 
 
+def _post_to_text(parsed: dict) -> str:
+    """把飞书富文本（post）消息体拍平成纯文本。
+
+    结构：{"title": "", "content": [[{"tag": "text", "text": "..."}, ...], ...]}
+    每个子列表是一个段落；@ 占位、图片、表情元素没有可读文字，直接丢弃。
+    """
+    blocks = parsed.get("content") or parsed.get("content_v2") or []
+    if not isinstance(blocks, list):
+        return ""
+    lines = []
+    title = str(parsed.get("title", "") or "").strip()
+    if title:
+        lines.append(title)
+    for para in blocks:
+        if not isinstance(para, list):
+            continue
+        parts = []
+        for el in para:
+            if not isinstance(el, dict):
+                continue
+            tag = el.get("tag")
+            if tag in ("text", "a", "md", "code_block"):
+                parts.append(str(el.get("text", "") or ""))
+        line = "".join(parts).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def extract_text(event: P2ImMessageReceiveV1) -> str:
     try:
         raw = event.event.message.content or ""
         parsed = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
         parsed = {}
-    text = str(parsed.get("text", "")).strip()
+    if not isinstance(parsed, dict):
+        return ""
+    text = str(parsed.get("text", "") or "").strip()
+    if not text and ("content" in parsed or "content_v2" in parsed):
+        # 富文本（post）消息没有 "text" 字段，需要按段落拍平
+        text = _post_to_text(parsed)
     # 去掉飞书 @ 机器人的占位符 <at user_id="..."></at>
     while "<at " in text:
         start = text.find("<at ")

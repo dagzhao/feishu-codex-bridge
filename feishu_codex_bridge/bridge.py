@@ -259,6 +259,19 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
     chat_id = event.event.message.chat_id or ""
     prompt = extract_text(event)
     if not prompt:
+        # 曾经这里直接 return，导致富文本/图片消息静默丢失、用户以为机器人挂了
+        msg_type = str(getattr(event.event.message, "message_type", "") or "unknown")
+        LOGGER.warning(
+            "消息无可读文本，已忽略: message_id=%s type=%s",
+            getattr(event.event.message, "message_id", ""),
+            msg_type,
+        )
+        send_text(
+            client,
+            chat_id,
+            f"⚠️ 这条消息里没有可读文字（类型：{msg_type}）。\n"
+            "目前支持纯文字和富文本；图片、文件、语音请转成文字再发。",
+        )
         return
     if not is_allowed(event, config):
         send_text(client, chat_id, "❌ 你没有权限使用此机器人。")

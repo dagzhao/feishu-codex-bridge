@@ -131,6 +131,52 @@ def test_extract_text_empty():
     assert extract_text(event) == ""
 
 
+def make_post_event(content: dict, message_type: str = "post"):
+    return P2ImMessageReceiveV1(
+        {
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_test"}},
+                "message": {
+                    "message_id": "om_test",
+                    "chat_id": "oc_test",
+                    "chat_type": "p2p",
+                    "message_type": message_type,
+                    "content": json.dumps(content, ensure_ascii=False),
+                },
+            }
+        }
+    )
+
+
+def test_extract_text_post_real_payload():
+    """真实案例（2026-10-31 09:43 丢消息）：飞书把带编号的输入转成了 post。"""
+    event = make_post_event({
+        "title": "",
+        "content": [[
+            {"tag": "text", "text": "1. ", "style": []},
+            {"tag": "text", "text": "已经配置了 2.已验证过 3.写吧 4.在forti 已实现了单方向策略，你可以看策略", "style": []},
+        ]],
+    })
+    assert extract_text(event) == "1. 已经配置了 2.已验证过 3.写吧 4.在forti 已实现了单方向策略，你可以看策略"
+
+
+def test_extract_text_post_multi_paragraph_drops_at_and_img():
+    event = make_post_event({
+        "title": "巡检结果",
+        "content": [
+            [{"tag": "at", "user_id": "ou_bot"}, {"tag": "text", "text": "第一段"}],
+            [{"tag": "text", "text": "第二段"}, {"tag": "img", "image_key": "img_x"}],
+            [{"tag": "a", "href": "https://example.com", "text": "链接文字"}],
+        ],
+    })
+    assert extract_text(event) == "巡检结果\n第一段\n第二段\n链接文字"
+
+
+def test_extract_text_image_returns_empty():
+    event = make_post_event({"image_key": "img_v3_abc"}, message_type="image")
+    assert extract_text(event) == ""
+
+
 def test_is_allowed_whitelisted_user():
     event = make_event("x", open_id="ou_owner")
     config = {"allowed_open_ids": ["ou_owner"], "allowed_chat_ids": []}
@@ -155,17 +201,23 @@ def test_is_allowed_empty_lists_allows_everyone():
     assert is_allowed(event, config) is True
 
 
-def test_handle_empty_prompt_returns_without_sending():
+def test_handle_empty_prompt_sends_hint(monkeypatch):
+    """空内容不再静默丢弃：回一条提示，且不触发后端执行。"""
+    import feishu_codex_bridge.bridge as bridge_mod
     from feishu_codex_bridge.bridge import handle_message
 
     sent = []
-
-    def fake_send(client, chat_id, text):
-        sent.append(text)
+    called = []
+    monkeypatch.setattr(bridge_mod, "send_text",
+                        lambda client, chat_id, text: sent.append(text))
+    monkeypatch.setattr(bridge_mod, "run_task",
+                        lambda *a, **k: called.append(1) or "不该执行")
 
     event = make_event("  ")
     handle_message(event, {"dsh_bin": "", "workdir": ""}, object())
-    assert sent == []
+    assert len(sent) == 1
+    assert "没有可读文字" in sent[0]
+    assert called == []
 
 
 def test_mark_processed_deduplicates():
