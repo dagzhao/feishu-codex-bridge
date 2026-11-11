@@ -11,7 +11,7 @@
   "agy_effort": "high",
   "workdir": "/Users/zhaojingtao/Documents/feishu-workspace-agy",
   "session_idle_timeout_min": 0,
-  "task_timeout_sec": 600,
+  "task_timeout_sec": 1200,
   "progress_interval_sec": 10,
   "max_reply_len": 3500,
   "log_file": "bridge.agy.log"

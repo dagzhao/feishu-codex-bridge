@@ -489,7 +489,7 @@ def test_handle_message_dispatches_to_backend(monkeypatch):
     monkeypatch.setattr(
         bridge_mod,
         "send_card",
-        lambda client, chat_id, text, title=None: cards.append((text, title)),
+        lambda client, chat_id, text, title=None, **kwargs: cards.append((text, title)),
     )
 
     config = {

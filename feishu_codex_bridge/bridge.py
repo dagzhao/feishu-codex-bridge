@@ -323,10 +323,14 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
             session_id=_shared_session_id(backend, idle_timeout_sec=idle_sec),
             on_session_id=_on_session_id,
         )
-    max_len = int(config.get("max_reply_len", 3500))
-    if len(result) > max_len:
-        result = result[:max_len] + "\n\n…(结果过长已截断)"
-    send_card(client, chat_id, result, title=f"🤖 {backend.label} 执行结果")
+    send_card(
+        client,
+        chat_id,
+        result,
+        title=f"🤖 {backend.label} 执行结果",
+        open_id=open_id,
+        config=config,
+    )
 
 
 def make_handler(config: dict, client: lark.Client):

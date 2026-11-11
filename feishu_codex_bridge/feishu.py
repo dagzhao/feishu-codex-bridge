@@ -208,14 +208,39 @@ def _md_to_card_elements(text: str) -> list:
     return elements or [{"tag": "markdown", "content": text}]
 
 
-def send_card(client: lark.Client, chat_id: str, text: str, title: str = "🤖 DSH 执行结果") -> None:
+def send_card(
+    client: lark.Client,
+    chat_id: str,
+    text: str,
+    title: str = "🤖 DSH 执行结果",
+    open_id: str = "",
+    config: dict | None = None,
+) -> None:
     """用飞书消息卡片发送内容，markdown 会被渲染（表格转 column_set 多列组件）。
 
-    - 卡片 markdown 支持：加粗、行内代码、列表、链接、引用、标题。
-    - 表格不支持 → 转成原生 column_set 组件（表头加粗、多列并排）。
-    - 简单消息（无 markdown 特征）退化为纯文本发送。
-    - title 为卡片标题（调用方按当前后端传 "🤖 Claude/DSH 执行结果"）。
+    - 文本较短（<= doc_threshold）：直接渲染单张卡片。
+    - 文本较长（> doc_threshold 且 auto_create_doc 为真）：自动创建飞书云文档，并在卡片中展示摘要与直接查看按钮。
+    - 若云文档创建失败：默认降级为单张完整卡片发送（不分页打扰），若配置 chunk_on_fallback 为真才分段。
     """
+    config = config or {}
+    doc_threshold = int(config.get("doc_threshold", 1500))
+    auto_create_doc = config.get("auto_create_doc", True)
+    chunk_on_fallback = config.get("chunk_on_fallback", False)
+
+    if len(text) > doc_threshold and auto_create_doc:
+        try:
+            doc_title = _extract_doc_title(text, default=title)
+            doc_id, doc_url = create_feishu_doc(client, doc_title, text, open_id=open_id)
+            summary = text.strip()[:350].rstrip()
+            send_doc_card(client, chat_id, doc_url, title, summary)
+            LOGGER.info("已成功生成飞书云文档并投递卡片: doc_id=%s doc_url=%s", doc_id, doc_url)
+            return
+        except Exception as e:
+            LOGGER.warning("自动创建飞书文档失败（将回退为单张完整卡片，不分页）: %s", e)
+            if chunk_on_fallback:
+                send_chunked_cards(client, chat_id, text, title=title, chunk_size=doc_threshold)
+                return
+
     elements = _md_to_card_elements(text)
     has_md = any(
         e["tag"] == "column_set" or any(seg in e.get("content", "") for seg in ("**", "`", "#", "- ", "* ", "> "))
@@ -249,3 +274,239 @@ def send_card(client: lark.Client, chat_id: str, text: str, title: str = "🤖 D
     response = client.im.v1.message.create(request)
     if not response.success():
         LOGGER.error("发送卡片失败: code=%s msg=%s", response.code, response.msg)
+
+
+def _extract_doc_title(text: str, default: str = "执行报告") -> str:
+    """从文本首行或首个标题提取文档标题。"""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cleaned = re.sub(r"^[#\s*`>-]+", "", line).strip()
+        if cleaned:
+            return cleaned[:40]
+    return f"{default}"
+
+
+def _split_text_chunks(text: str, max_chars: int = 1500) -> list[str]:
+    """按行安全拆分超长文本，保证单条卡片在限制字符以内。"""
+    lines = text.splitlines(keepends=True)
+    chunks: list[str] = []
+    buf: list[str] = []
+    curr_len = 0
+    for line in lines:
+        if curr_len + len(line) > max_chars and buf:
+            chunks.append("".join(buf).strip())
+            buf = []
+            curr_len = 0
+        buf.append(line)
+        curr_len += len(line)
+    if buf:
+        chunks.append("".join(buf).strip())
+    return chunks or [text]
+
+
+def _make_docx_text_run(content: str) -> lark.docx.v1.TextElement:
+    return lark.docx.v1.TextElement.builder().text_run(
+        lark.docx.v1.TextRun.builder().content(content).build()
+    ).build()
+
+
+def _make_docx_block(bt: int, content: str) -> lark.docx.v1.Block:
+    text_obj = lark.docx.v1.Text.builder().elements([_make_docx_text_run(content)]).build()
+    builder = lark.docx.v1.Block.builder().block_type(bt)
+    if bt == 2:
+        builder.text(text_obj)
+    elif bt == 3:
+        builder.heading1(text_obj)
+    elif bt == 4:
+        builder.heading2(text_obj)
+    elif bt == 5:
+        builder.heading3(text_obj)
+    elif bt == 12:
+        builder.bullet(text_obj)
+    elif bt == 13:
+        builder.ordered(text_obj)
+    elif bt == 14:
+        builder.code(text_obj)
+    elif bt == 15:
+        builder.quote(text_obj)
+    return builder.build()
+
+
+def _md_to_docx_blocks(text: str) -> list[lark.docx.v1.Block]:
+    """把 Markdown 转换成飞书 Docx blocks。"""
+    normalized = md_table_to_codeblock(text)
+    lines = normalized.splitlines()
+    blocks = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        trimmed = line.strip()
+        if not trimmed:
+            i += 1
+            continue
+        if trimmed.startswith("```"):
+            code_lines = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            blocks.append(_make_docx_block(14, "\n".join(code_lines) or " "))
+        elif trimmed.startswith("### "):
+            blocks.append(_make_docx_block(5, trimmed[4:].strip()))
+        elif trimmed.startswith("## "):
+            blocks.append(_make_docx_block(4, trimmed[3:].strip()))
+        elif trimmed.startswith("# "):
+            blocks.append(_make_docx_block(3, trimmed[2:].strip()))
+        elif trimmed.startswith("- ") or trimmed.startswith("* "):
+            blocks.append(_make_docx_block(12, trimmed[2:].strip()))
+        elif re.match(r"^\d+\.\s", trimmed):
+            m = re.match(r"^\d+\.\s(.*)", trimmed)
+            blocks.append(_make_docx_block(13, m.group(1).strip() if m else trimmed))
+        elif trimmed.startswith("> "):
+            blocks.append(_make_docx_block(15, trimmed[2:].strip()))
+        elif trimmed in ("---", "***"):
+            b = lark.docx.v1.Block.builder().block_type(22).divider(lark.docx.v1.Divider.builder().build()).build()
+            blocks.append(b)
+        else:
+            blocks.append(_make_docx_block(2, trimmed))
+        i += 1
+    return blocks
+
+
+def _set_doc_permissions(client: lark.Client, doc_id: str, open_id: str = "") -> None:
+    """尝试为文档设置阅读权限（给提问者授权 + 设置租户内可读）。"""
+    if open_id:
+        try:
+            req = (
+                lark.drive.v1.CreatePermissionMemberRequest.builder()
+                .token(doc_id)
+                .type("docx")
+                .need_notification(False)
+                .request_body(
+                    lark.drive.v1.BaseMember.builder()
+                    .member_type("openid")
+                    .member_id(open_id)
+                    .perm("view")
+                    .build()
+                )
+                .build()
+            )
+            client.drive.v1.permission_member.create(req)
+        except Exception as e:
+            LOGGER.debug("为用户单独设置文档权限失败: %s", e)
+
+    try:
+        req = (
+            lark.drive.v1.PatchPermissionPublicRequest.builder()
+            .token(doc_id)
+            .type("docx")
+            .request_body(
+                lark.drive.v1.PermissionPublicRequest.builder()
+                .link_share_entity("tenant_readable")
+                .build()
+            )
+            .build()
+        )
+        client.drive.v1.permission_public.patch(req)
+    except Exception as e:
+        LOGGER.debug("设置文档公共分享权限失败: %s", e)
+
+
+def create_feishu_doc(client: lark.Client, title: str, text: str, open_id: str = "") -> tuple[str, str]:
+    """创建飞书云文档，写入 blocks 内容并设置权限，返回 (doc_id, doc_url)。"""
+    create_req = (
+        lark.docx.v1.CreateDocumentRequest.builder()
+        .request_body(
+            lark.docx.v1.CreateDocumentRequestBody.builder()
+            .title(title)
+            .build()
+        )
+        .build()
+    )
+    create_resp = client.docx.v1.document.create(create_req)
+    if not create_resp.success():
+        raise RuntimeError(f"创建文档失败 (code={create_resp.code}): {create_resp.msg}")
+
+    doc_id = create_resp.data.document.document_id
+    doc_url = f"https://feishu.cn/docx/{doc_id}"
+
+    blocks = _md_to_docx_blocks(text)
+    # 飞书 API 限制单次插入最多 50 个 block
+    for i in range(0, len(blocks), 50):
+        chunk = blocks[i : i + 50]
+        child_req = (
+            lark.docx.v1.CreateDocumentBlockChildrenRequest.builder()
+            .document_id(doc_id)
+            .block_id(doc_id)
+            .request_body(
+                lark.docx.v1.CreateDocumentBlockChildrenRequestBody.builder()
+                .children(chunk)
+                .build()
+            )
+            .build()
+        )
+        child_resp = client.docx.v1.document_block_children.create(child_req)
+        if not child_resp.success():
+            LOGGER.warning("写入文档 block 批次失败: code=%s msg=%s", child_resp.code, child_resp.msg)
+
+    _set_doc_permissions(client, doc_id, open_id=open_id)
+    return doc_id, doc_url
+
+
+def send_doc_card(client: lark.Client, chat_id: str, doc_url: str, title: str, summary: str) -> None:
+    """发送包含飞书云文档跳转按钮的卡片。"""
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": f"{title}（已生成飞书云文档）"},
+            "template": "blue",
+        },
+        "elements": [
+            {
+                "tag": "markdown",
+                "content": f"✨ 本次任务内容较长，已为您自动转成飞书云文档，完整排版、目录及代码可直接在线查看。\n\n**核心摘要：**\n{summary}\n\n...",
+            },
+            {"tag": "hr"},
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "📖 打开飞书文档查看全文"},
+                        "type": "primary",
+                        "url": doc_url,
+                    }
+                ],
+            },
+        ],
+    }
+    content = json.dumps(card, ensure_ascii=False)
+    request = (
+        lark.im.v1.CreateMessageRequest.builder()
+        .receive_id_type("chat_id")
+        .request_body(
+            lark.im.v1.CreateMessageRequestBody.builder()
+            .receive_id(chat_id)
+            .msg_type("interactive")
+            .content(content)
+            .build()
+        )
+        .build()
+    )
+    resp = client.im.v1.message.create(request)
+    if not resp.success():
+        LOGGER.error("发送云文档卡片失败: code=%s msg=%s", resp.code, resp.msg)
+
+
+def send_chunked_cards(client: lark.Client, chat_id: str, text: str, title: str = "🤖 执行结果", chunk_size: int = 1500) -> None:
+    """分段卡片发送：当无法生成云文档时降级使用，避免消息被飞书截断。"""
+    chunks = _split_text_chunks(text, max_chars=chunk_size)
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks, 1):
+        sub_title = f"{title} ({idx}/{total})" if total > 1 else title
+        send_card(client, chat_id, chunk, title=sub_title, config={"auto_create_doc": False})
+
+
+send_response = send_card
