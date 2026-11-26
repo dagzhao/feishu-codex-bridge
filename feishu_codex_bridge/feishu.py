@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import time
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
@@ -414,6 +415,57 @@ def _set_doc_permissions(client: lark.Client, doc_id: str, open_id: str = "") ->
         LOGGER.debug("设置文档公共分享权限失败: %s", e)
 
 
+def _delete_feishu_doc_quietly(client: lark.Client, doc_id: str) -> None:
+    """写入失败时尽力清理空文档，避免残留空白云文档。"""
+    try:
+        req = (
+            lark.drive.v1.DeleteFileRequest.builder()
+            .file_token(doc_id)
+            .type("docx")
+            .build()
+        )
+        client.drive.v1.file.delete(req)
+    except Exception as e:
+        LOGGER.debug("清理失败的空文档异常: doc_id=%s err=%s", doc_id, e)
+
+
+def _write_docx_blocks_batch(
+    client: lark.Client,
+    doc_id: str,
+    chunk: list[lark.docx.v1.Block],
+    *,
+    max_attempts: int = 3,
+    backoff_base: float = 1.0,
+) -> None:
+    """写入单批 docx blocks，遇到瞬时超时/异常时退避重试，全失败则抛错。"""
+    last_err = "unknown error"
+    for attempt in range(1, max_attempts + 1):
+        child_req = (
+            lark.docx.v1.CreateDocumentBlockChildrenRequest.builder()
+            .document_id(doc_id)
+            .block_id(doc_id)
+            .request_body(
+                lark.docx.v1.CreateDocumentBlockChildrenRequestBody.builder()
+                .children(chunk)
+                .build()
+            )
+            .build()
+        )
+        try:
+            child_resp = client.docx.v1.document_block_children.create(child_req)
+            if child_resp.success():
+                return
+            last_err = f"code={child_resp.code} msg={child_resp.msg}"
+        except Exception as e:
+            last_err = str(e)
+
+        LOGGER.warning("写入文档 block 批次失败 (尝试 %d/%d): %s", attempt, max_attempts, last_err)
+        if attempt < max_attempts and backoff_base > 0:
+            time.sleep(backoff_base * (2 ** (attempt - 1)))
+
+    raise RuntimeError(f"写入文档内容失败: {last_err}")
+
+
 def create_feishu_doc(client: lark.Client, title: str, text: str, open_id: str = "") -> tuple[str, str]:
     """创建飞书云文档，写入 blocks 内容并设置权限，返回 (doc_id, doc_url)。"""
     create_req = (
@@ -434,22 +486,12 @@ def create_feishu_doc(client: lark.Client, title: str, text: str, open_id: str =
 
     blocks = _md_to_docx_blocks(text)
     # 飞书 API 限制单次插入最多 50 个 block
-    for i in range(0, len(blocks), 50):
-        chunk = blocks[i : i + 50]
-        child_req = (
-            lark.docx.v1.CreateDocumentBlockChildrenRequest.builder()
-            .document_id(doc_id)
-            .block_id(doc_id)
-            .request_body(
-                lark.docx.v1.CreateDocumentBlockChildrenRequestBody.builder()
-                .children(chunk)
-                .build()
-            )
-            .build()
-        )
-        child_resp = client.docx.v1.document_block_children.create(child_req)
-        if not child_resp.success():
-            LOGGER.warning("写入文档 block 批次失败: code=%s msg=%s", child_resp.code, child_resp.msg)
+    try:
+        for i in range(0, len(blocks), 50):
+            _write_docx_blocks_batch(client, doc_id, blocks[i : i + 50])
+    except Exception:
+        _delete_feishu_doc_quietly(client, doc_id)
+        raise
 
     _set_doc_permissions(client, doc_id, open_id=open_id)
     return doc_id, doc_url

@@ -4,6 +4,7 @@ from feishu_codex_bridge.feishu import (
     _extract_doc_title,
     _split_text_chunks,
     _md_to_docx_blocks,
+    create_feishu_doc,
     send_card,
 )
 
@@ -105,3 +106,89 @@ def test_send_card_auto_chunking_fallback(monkeypatch):
     send_card(mock_client, "oc_test", long_text, title="测试任务", config={"doc_threshold": 300, "chunk_on_fallback": True})
 
     assert len(sent_cards) > 1
+
+
+def _make_doc_mock_client(block_results):
+    """构造可模拟 create_feishu_doc 流程的 mock client。"""
+    mock_client = MagicMock()
+    create_resp = MagicMock()
+    create_resp.success.return_value = True
+    create_resp.data.document.document_id = "doc_test_123"
+    mock_client.docx.v1.document.create.return_value = create_resp
+
+    responses = []
+    for ok, code, msg in block_results:
+        r = MagicMock()
+        r.success.return_value = ok
+        r.code = code
+        r.msg = msg
+        responses.append(r)
+    mock_client.docx.v1.document_block_children.create.side_effect = responses
+    return mock_client
+
+
+def test_create_feishu_doc_retries_then_succeeds(monkeypatch):
+    """写入 block 遇到网关超时时自动重试，成功后正常返回文档链接且不删文档。"""
+    import feishu_codex_bridge.feishu as feishu_mod
+
+    monkeypatch.setattr(feishu_mod.time, "sleep", lambda _: None)
+    mock_client = _make_doc_mock_client([
+        (False, 2200, "Gateway timeout"),
+        (True, 0, "ok"),
+    ])
+
+    doc_id, doc_url = create_feishu_doc(mock_client, "测试标题", "# 标题\n正文内容")
+
+    assert doc_id == "doc_test_123"
+    assert doc_url == "https://feishu.cn/docx/doc_test_123"
+    assert mock_client.docx.v1.document_block_children.create.call_count == 2
+    mock_client.drive.v1.file.delete.assert_not_called()
+
+
+def test_create_feishu_doc_raises_and_cleans_up_on_persistent_failure(monkeypatch):
+    """重试全部失败后抛错并清理空白云文档，避免返回空文档链接。"""
+    import feishu_codex_bridge.feishu as feishu_mod
+
+    monkeypatch.setattr(feishu_mod.time, "sleep", lambda _: None)
+    mock_client = _make_doc_mock_client([
+        (False, 2200, "Gateway timeout"),
+        (False, 2200, "Gateway timeout"),
+        (False, 2200, "Gateway timeout"),
+    ])
+
+    with pytest.raises(RuntimeError, match="2200"):
+        create_feishu_doc(mock_client, "测试标题", "# 标题\n正文内容")
+
+    assert mock_client.docx.v1.document_block_children.create.call_count == 3
+    mock_client.drive.v1.file.delete.assert_called_once()
+    mock_client.drive.v1.permission_public.patch.assert_not_called()
+
+
+def test_send_card_falls_back_when_doc_block_write_fails(monkeypatch):
+    """正文写入持续失败时，send_card 必须回退发完整卡片，而不是发空白云文档链接。"""
+    import json
+    import feishu_codex_bridge.feishu as feishu_mod
+
+    monkeypatch.setattr(feishu_mod.time, "sleep", lambda _: None)
+    mock_client = _make_doc_mock_client([
+        (False, 2200, "Gateway timeout"),
+        (False, 2200, "Gateway timeout"),
+        (False, 2200, "Gateway timeout"),
+    ])
+    sent_requests = []
+
+    def fake_send_msg(req):
+        sent_requests.append(req)
+        resp = MagicMock()
+        resp.success.return_value = True
+        return resp
+
+    mock_client.im.v1.message.create.side_effect = fake_send_msg
+
+    long_text = "# 标题\n" + ("详细排查内容。\n" * 60)
+    send_card(mock_client, "oc_test", long_text, title="测试", config={"doc_threshold": 200})
+
+    assert len(sent_requests) == 1
+    payload = sent_requests[0].request_body.content
+    assert "打开飞书文档查看全文" not in payload
+    assert "详细排查内容" in json.dumps(json.loads(payload), ensure_ascii=False)
