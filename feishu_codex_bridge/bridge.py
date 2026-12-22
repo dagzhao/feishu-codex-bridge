@@ -8,7 +8,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
@@ -23,6 +23,21 @@ from .feishu import (
     open_id_of,
     send_card,
     send_text,
+)
+from .media import (
+    DEFAULT_MAX_DOWNLOAD_MB,
+    DEFAULT_MAX_INBOX_MB,
+    DEFAULT_MAX_SEND_PER_REPLY,
+    DEFAULT_RETENTION_HOURS,
+    build_prompt_with_attachments,
+    cleanup_inbox,
+    clear_inbox,
+    download_event_attachments,
+    extract_attachments,
+    format_ack_summary,
+    remove_files,
+    send_outgoing_media,
+    start_inbox_cleaner,
 )
 
 LOGGER = logging.getLogger("feishu_codex_bridge")
@@ -194,13 +209,19 @@ def _migrate_legacy_map(data: dict) -> dict:
     return {_SESSIONS_KEY: sessions}
 
 
-def _shared_session_id(backend: Backend, idle_timeout_sec: Optional[float] = None) -> str:
+def _shared_session_id(
+    backend: Backend,
+    idle_timeout_sec: Optional[float] = None,
+    *,
+    on_rotate: Optional[Callable[[], None]] = None,
+) -> str:
     """读取（或创建）当前后端共用的固定会话 id。
 
     idle_timeout_sec 非空时：距上次消息超过该时长 → 自动轮换到全新会话 id
-    （旧会话结束）；未超时 → 沿用并刷新 active_at。为 None 则永不因空闲
-    轮换（只有「新会话」命令强制重置）。分区内格式不符当前后端的脏数据
-    视为无效并重建。调用方需持有 _RUN_LOCK（同一会话不能并发写）。
+    （旧会话结束，并触发 on_rotate 回调清理临时附件）；未超时 → 沿用并刷新
+    active_at。为 None 则永不因空闲轮换（只有「新会话」命令强制重置）。
+    分区内格式不符当前后端的脏数据视为无效并重建。调用方需持有 _RUN_LOCK
+    （同一会话不能并发写）。
     """
     data = _migrate_legacy_map(_load_session_map())
     sessions = data.setdefault(_SESSIONS_KEY, {})
@@ -214,6 +235,7 @@ def _shared_session_id(backend: Backend, idle_timeout_sec: Optional[float] = Non
     if sid and not backend.looks_like(str(sid)):
         LOGGER.warning("会话 id %r 不符合 %s 后端格式，视为无效并重建", sid, backend.name)
         sid = None
+    rotated = False
     if sid and idle_timeout_sec and last is not None:
         try:
             idle = now - float(last)
@@ -222,10 +244,16 @@ def _shared_session_id(backend: Backend, idle_timeout_sec: Optional[float] = Non
         if idle > idle_timeout_sec:
             LOGGER.info("会话空闲 %.0f 秒（>%.0f），自动开启新会话", idle, idle_timeout_sec)
             sid = None
+            rotated = True
     if not sid:
         sid = backend.new_session_id()
     sessions[backend.name] = {"id": sid, "active_at": now}
     _save_session_map(data)
+    if rotated and on_rotate is not None:
+        try:
+            on_rotate()
+        except Exception:
+            LOGGER.exception("会话轮换回调执行失败")
     return sid
 
 
@@ -242,35 +270,54 @@ def _reset_shared_session(backend: Backend) -> None:
     _save_session_map(data)
 
 
-def handle_commands(prompt: str, backend: Backend) -> Optional[str]:
+def _media_settings(config: dict) -> dict:
+    """读取图片/文件收发与自动清理配置项（全部有安全默认值）。"""
+    return {
+        "retention_hours": float(config.get("media_retention_hours", DEFAULT_RETENTION_HOURS)),
+        "max_inbox_mb": float(config.get("media_max_inbox_mb", DEFAULT_MAX_INBOX_MB)),
+        "max_download_mb": float(config.get("media_max_download_mb", DEFAULT_MAX_DOWNLOAD_MB)),
+        "max_send_per_reply": int(config.get("media_max_send_per_reply", DEFAULT_MAX_SEND_PER_REPLY)),
+        "auto_send": bool(config.get("media_auto_send", True)),
+    }
+
+
+def handle_commands(
+    prompt: str,
+    backend: Backend,
+    workdir: Optional[str] = None,
+) -> Optional[str]:
     """处理会话管理命令；返回回复文本，非命令消息返回 None。
 
-    「新会话」删除当前后端的共用会话映射（轮换 id），下次对话走全新
-    上下文；旧会话文件由各自后端侧保留，桥接层不删任何会话。
+    「新会话」删除当前后端的共用会话映射（轮换 id）并清空该工作区的
+    飞书临时附件缓存，下次对话走全新上下文；旧会话文件由各自后端侧保留，
+    桥接层不删任何会话。
     """
     prompt = prompt.strip()
     if prompt in _CLEAR_CMDS:
         _reset_shared_session(backend)
+        if workdir:
+            clear_inbox(workdir)
         return "🆕 已开启新会话：下次对话将使用全新上下文。"
     return None
 
 
 def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Client) -> None:
     chat_id = event.event.message.chat_id or ""
-    prompt = extract_text(event)
-    if not prompt:
-        # 曾经这里直接 return，导致富文本/图片消息静默丢失、用户以为机器人挂了
+    text = extract_text(event)
+    attachments = extract_attachments(event)
+    if not text and not attachments:
+        # 曾经这里直接 return，导致空/不支持消息静默丢失、用户以为机器人挂了
         msg_type = str(getattr(event.event.message, "message_type", "") or "unknown")
         LOGGER.warning(
-            "消息无可读文本，已忽略: message_id=%s type=%s",
+            "消息无可读内容，已忽略: message_id=%s type=%s",
             getattr(event.event.message, "message_id", ""),
             msg_type,
         )
         send_text(
             client,
             chat_id,
-            f"⚠️ 这条消息里没有可读文字（类型：{msg_type}）。\n"
-            "目前支持纯文字和富文本；图片、文件、语音请转成文字再发。",
+            f"⚠️ 这条消息里没有可读文字或支持的图片/文件（类型：{msg_type}）。\n"
+            "目前支持纯文字、富文本、图片和文件（含 PDF/Office）；语音等请转成文字再发。",
         )
         return
     if not is_allowed(event, config):
@@ -280,17 +327,52 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
 
     backend = get_backend(config)
     open_id = open_id_of(event)
-    command_reply = handle_commands(prompt, backend)
-    if command_reply is not None:
-        LOGGER.info("命令处理: open_id=%s 命令=%s", open_id, prompt.strip()[:50])
-        send_text(client, chat_id, command_reply)
-        return
+    workdir = config.get("workdir", "")
 
-    send_text(client, chat_id, f"🧠 收到指令，{backend.label} 开始处理：\n{prompt[:500]}")
+    if not attachments:
+        command_reply = handle_commands(text, backend, workdir=workdir)
+        if command_reply is not None:
+            LOGGER.info("命令处理: open_id=%s 命令=%s", open_id, text.strip()[:50])
+            send_text(client, chat_id, command_reply)
+            return
 
-    def _send_progress(text: str) -> None:
+    media_cfg = _media_settings(config)
+    downloaded = []
+    download_errors: list[str] = []
+    if attachments:
+        if workdir:
+            cleanup_inbox(
+                workdir,
+                max_age_hours=media_cfg["retention_hours"],
+                max_total_mb=media_cfg["max_inbox_mb"],
+            )
+        downloaded, download_errors = download_event_attachments(
+            client,
+            event,
+            attachments,
+            workdir or ".",
+            max_download_mb=media_cfg["max_download_mb"],
+        )
+        if not downloaded and not text:
+            err_detail = download_errors[0] if download_errors else "未知错误"
+            send_text(
+                client,
+                chat_id,
+                f"❌ 附件下载失败：{err_detail}\n"
+                "（如提示权限不足，请在飞书开放平台为机器人开通 im:resource 权限并发布新版本。）",
+            )
+            return
+        prompt = build_prompt_with_attachments(text, downloaded, download_errors)
+        ack_summary = format_ack_summary(text, downloaded)
+    else:
+        prompt = text
+        ack_summary = text[:500]
+
+    send_text(client, chat_id, f"🧠 收到指令，{backend.label} 开始处理：\n{ack_summary}")
+
+    def _send_progress(msg: str) -> None:
         try:
-            send_text(client, chat_id, text)
+            send_text(client, chat_id, msg)
         except Exception:
             LOGGER.exception("发送过程提示失败")
 
@@ -311,18 +393,41 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
         sessions[backend.name] = {"id": sid, "active_at": time.time()}
         _save_session_map(data)
 
+    downloaded_paths = [d.path for d in downloaded]
+
+    def _on_session_rotate() -> None:
+        if workdir:
+            clear_inbox(workdir, keep_paths=downloaded_paths)
+
     with _RUN_LOCK:
-        result = run_task(
-            backend,
-            config,
-            prompt,
-            workdir=config["workdir"],
-            timeout=int(config.get("task_timeout_sec", 300)),
-            on_progress=_send_progress,
-            progress_interval=float(config.get("progress_interval_sec", 10)),
-            session_id=_shared_session_id(backend, idle_timeout_sec=idle_sec),
-            on_session_id=_on_session_id,
-        )
+        try:
+            result = run_task(
+                backend,
+                config,
+                prompt,
+                workdir=workdir,
+                timeout=int(config.get("task_timeout_sec", 300)),
+                on_progress=_send_progress,
+                progress_interval=float(config.get("progress_interval_sec", 10)),
+                session_id=_shared_session_id(
+                    backend,
+                    idle_timeout_sec=idle_sec,
+                    on_rotate=_on_session_rotate,
+                ),
+                on_session_id=_on_session_id,
+            )
+        finally:
+            if downloaded_paths:
+                if media_cfg["retention_hours"] <= 0:
+                    remove_files(downloaded_paths, workdir=workdir)
+                elif workdir:
+                    cleanup_inbox(
+                        workdir,
+                        max_age_hours=media_cfg["retention_hours"],
+                        max_total_mb=media_cfg["max_inbox_mb"],
+                        keep_paths=downloaded_paths,
+                    )
+
     send_card(
         client,
         chat_id,
@@ -331,6 +436,24 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
         open_id=open_id,
         config=config,
     )
+
+    if media_cfg["auto_send"]:
+        _, media_errors = send_outgoing_media(
+            client,
+            chat_id,
+            result,
+            workdir=workdir,
+            exclude_paths=downloaded_paths,
+            max_items=media_cfg["max_send_per_reply"],
+        )
+        if media_errors:
+            send_text(
+                client,
+                chat_id,
+                "⚠️ 部分图片/文件回传失败：\n"
+                + "\n".join(f"- {err}" for err in media_errors[:3])
+                + "\n（如提示权限不足，请在飞书开放平台开通 im:resource 权限并发布新版本。）",
+            )
 
 
 def make_handler(config: dict, client: lark.Client):
@@ -398,6 +521,19 @@ def main(cli_args: Optional[list[str]] = None) -> None:
         config_path.name,
     )
     client = build_lark_client(config)
+    workdir = config.get("workdir")
+    if workdir:
+        media_cfg = _media_settings(config)
+        cleanup_inbox(
+            workdir,
+            max_age_hours=media_cfg["retention_hours"],
+            max_total_mb=media_cfg["max_inbox_mb"],
+        )
+        start_inbox_cleaner(
+            workdir,
+            max_age_hours=media_cfg["retention_hours"],
+            max_total_mb=media_cfg["max_inbox_mb"],
+        )
 
     def _on_reconnecting() -> None:
         global _drop_started_at, _reconnecting, _warned_long_disconnect

@@ -69,7 +69,8 @@
 - `feishu_codex_bridge/`：主包
   - `config.py`：配置加载、`claude_bin`/`dsh_bin` 解析、启动自检、日志初始化
   - `feishu.py`：飞书客户端、消息解析、权限判断、消息发送与卡片渲染
-  - `backend.py`：后端注册表（claude / dsh 元数据）与统一分派 `run_task`
+  - `media.py`：飞书图片与文件（PDF/Office 等）双向收发、`.feishu_inbox` 过期与容量自动清理
+  - `backend.py`：后端注册表（claude / dsh / agy 元数据）与统一分派 `run_task`
   - `claude.py`：调用本机 `claude -p` headless（会话快路径 + 双向回退 + 超时）
   - `dsh.py`：调用本机 `dsh --profile headless` 执行一次性任务
   - `sessions.py`：读取 Codex 会话记录的遗留模块（当前未使用，保留参考）

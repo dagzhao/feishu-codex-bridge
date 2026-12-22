@@ -13,7 +13,7 @@
 1. 打开 <https://open.feishu.cn> 登录（个人可免费创建团队）。
 2. 创建**企业自建应用**，启用**机器人**能力。
 3. 在「凭证与基础信息」复制 **App ID** 和 **App Secret**。
-4. 在「权限管理」开通 `im:message`、`im:message:send_as_bot`（可选 `im:chat:readonly`）。
+4. 在「权限管理」开通 `im:message`、`im:message:send_as_bot`、`im:resource`（收发图片/PDF/文件；可选 `im:chat:readonly`）。
 5. 在「事件与回调」选择**长连接模式**，添加事件 `im.message.receive_v1`。
 6. 在「版本管理与发布」创建版本并发布（自建企业本人审批，即时通过）。
 7. 在飞书里搜索应用名，进入单聊并获取自己的 open_id（见 FEISHU_SETUP.md 第 8 步）。

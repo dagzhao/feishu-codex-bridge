@@ -14,5 +14,10 @@
   "task_timeout_sec": 1200,
   "progress_interval_sec": 10,
   "max_reply_len": 3500,
+  "media_auto_send": true,
+  "media_retention_hours": 24,
+  "media_max_inbox_mb": 100,
+  "media_max_download_mb": 30,
+  "media_max_send_per_reply": 5,
   "log_file": "bridge.agy.log"
 }
