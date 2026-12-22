@@ -111,7 +111,30 @@ cd /Users/zhaojingtao/Documents/feishu-bridge && .venv/bin/python -m pytest
 - `查询系统状态`
 - `整理一下项目目录结构`
 
-机器人会先回复「🧠 收到指令，Claude 开始处理…」，任务完成后把结果以卡片发回来（卡片标题「🤖 Claude 执行结果」，按后端显示为 DSH）。
+- 机器人会先回复「🧠 收到指令，Claude 开始处理…」，任务完成后把结果以卡片发回来（卡片标题「🤖 Claude 执行结果」，按后端显示为 DSH）。
+
+### 图片与文件（PDF / Office）双向收发与自动清理
+
+需先在飞书开放平台为机器人开通 `im:resource` 权限并发布版本：
+
+- **你发图/发文件给机器人（入站）**：
+  - 支持直接发图片（`image`）、文件（`file`，如 PDF / Word / Excel / PPT / ZIP）以及富文本（`post`）内嵌图片；
+  - 通过白名单校验后，桥接层经 `im.v1.message_resource.get` 下载到 `<workdir>/.feishu_inbox/`（自带文件名防穿越净化、无后缀图片魔数嗅探与单文件大小上限保护），再把本地路径拼入给后端的 prompt。
+- **机器人回传图片/文件（出站）**：
+  - 自动扫描 AI 回复中引用的本机图片（`.png/.jpg/.jpeg/.gif/.webp/.bmp`，上限 10 MB）与交付类文件（`.pdf/.docx/.doc/.xlsx/.xls/.pptx/.ppt/.zip/.csv`，上限 30 MB），经 `im.v1.image.create` / `im.v1.file.create` 上传后以独立图片/文件消息发回飞书；
+  - 自动过滤代码文件（`.py/.md/.json` 等）、外链 URL 及 `.feishu_inbox/` 内的入站原文件（避免回传你刚发来的图/PDF）；
+  - 发送交互卡片前自动改写非飞书 `image_key` 的 Markdown 图片标记，规避飞书 `code=230099 / ErrCode 11310` 报错，且卡片接口异常时自动降级纯文本发送。
+- **临时资源自动清理（防止越积越多）**：
+  - **TTL 过期清理**：默认保留 `media_retention_hours = 24` 小时（设为 `0` 则每轮任务结束立即删除）；
+  - **总容量硬上限（LRU）**：`.feishu_inbox/` 默认上限 `media_max_inbox_mb = 100` MB，超限时按最老文件优先淘汰，同时保护当前正在执行轮次的附件；
+  - **多时机自动清扫**：服务启动清扫 + 收件前后清扫 + 后台每 30 分钟定时清扫 + 发送「新会话」/空闲超时轮换时立即清空；
+  - **保护正式文件**：仅自动删除桥接专属临时目录（`.feishu_inbox/` 与 `.feishu_outbox/`），绝不删除你的正式文件（如发票、病历、项目文件）。
+- **相关配置项**（均有默认值，可选填，详见 `config.example.json` / `config.agy.example.json`）：
+  - `media_auto_send`（默认 `true`）：是否自动回传回复中的本机图片/交付文件
+  - `media_retention_hours`（默认 `24`）：入站临时附件保留小时数，`0` 为用完即删
+  - `media_max_inbox_mb`（默认 `100`）：`.feishu_inbox/` 总容量上限（MB）
+  - `media_max_download_mb`（默认 `30`）：单附件最大下载大小（MB）
+  - `media_max_send_per_reply`（默认 `5`）：单次回复最多回传的附件个数
 
 ### 连接状态自动通知
 

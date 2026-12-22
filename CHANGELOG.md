@@ -1,0 +1,42 @@
+# 更新记录（Changelog）
+
+## 2026-12-22 — 图片与文件（PDF / Office）双向收发、自动资源清理与卡片图片修复
+
+### 背景与目标
+- 原桥接实现只解析纯文本与富文本文字，图片（`image`）、文件（`file`）及富文本内嵌图片会被拦截或丢弃；出站侧也仅支持纯文本、交互卡片和飞书云文档，无法把 AI 生成的图片或 PDF/Office 交付物传回飞书。
+- 新增双向媒体收发能力的同时，必须严格管理本地下载缓存的生命周期，防止临时文件越积越多占满磁盘。
+
+### 实现细节
+
+#### 1. 新增媒体模块 `feishu_codex_bridge/media.py`
+- **入站附件提取与下载**：
+  - `extract_attachments()`：解析 `image`、`file` 及 `post`（兼容平铺与按语言包裹结构）里的 `image_key` / `file_key`，去重保序，纯本地解析不触发网络请求。
+  - `download_attachment()` / `download_event_attachments()`：调用 `im.v1.message_resource.get` 下载到 `<workdir>/.feishu_inbox/`；对文件名做路径穿越净化（屏蔽 `../`、反斜杠与特殊字符）；对无后缀文件按文件头魔数嗅探扩展名（PNG/JPG/GIF/WEBP/BMP/PDF）；按流分块读取并校验 `media_max_download_mb`（默认 30 MB）；采用 `.tmp` 临时文件 + `os.replace` 原子落盘，失败立即删临时文件。
+  - `build_prompt_with_attachments()` / `format_ack_summary()`：把本地路径注入后端 prompt，同时向用户展示简洁确认文案（如 `[图片 x1]`、`[文件: report.pdf]`）。
+- **出站图片与文件回传**：
+  - `extract_outgoing_media()`：扫描 AI 回复中的 Markdown 图片/链接、反引号路径和绝对路径，解析 `file://` URI（处理 URL 编码与 `#L` 锚点）与相对工作目录路径；仅匹配图片（`.png/.jpg/.jpeg/.gif/.webp/.bmp`）与交付类文件（`.pdf/.docx/.doc/.xlsx/.xls/.pptx/.ppt/.zip/.csv`），自动跳过代码文件、外链 URL 及 `.feishu_inbox/` 内的入站原附件（防止回传用户刚发来的文件）；按出现顺序去重并受 `media_max_send_per_reply`（默认 5）限制。
+  - `upload_image()` / `send_image()`：校验 10 MB 上限，经 `im.v1.image.create` 上传后发 `msg_type="image"` 消息。
+  - `upload_file()` / `send_file()`：校验 30 MB 上限，按扩展名映射飞书 `file_type`（`pdf`/`doc`/`xls`/`ppt`/`mp4`/`opus`/`stream`），经 `im.v1.file.create` 上传后发 `msg_type="file"` 消息。
+  - `send_outgoing_media()`：逐个回传；若文件位于桥接专属临时目录 `.feishu_outbox/` 内则上传成功后立即删除，其它路径（用户的正式发票、病历、项目文件等）绝不删除。
+- **多层临时资源自动清理**：
+  - `cleanup_inbox()`：支持 **TTL 过期删除**（`media_retention_hours`，默认 24 小时）+ **总容量硬上限 LRU 淘汰**（`media_max_inbox_mb`，默认 100 MB，按 mtime 从旧到新删）+ 残留 `.tmp`（超 10 分钟）清理 + 空目录回收；支持 `keep_paths` 保护当前正在执行轮次的附件不被误删。
+  - `clear_inbox()`：清空 `.feishu_inbox/` 与 `.feishu_outbox/`（支持 `keep_paths`）。
+  - `remove_files()`：当 `media_retention_hours <= 0` 时，每轮任务结束在 `finally` 中立即删除该轮下载的附件（用完即删模式）。
+  - `start_inbox_cleaner()`：后台守护线程每 30 分钟定期清扫一次。
+
+#### 2. 桥接主流程集成 `feishu_codex_bridge/bridge.py`
+- 调整校验顺序：先纯本地提取文字与附件元数据 → 空内容直接提示 → **先过 `is_allowed()` 白名单校验再下载附件**（防止未授权用户触发落盘）。
+- 服务启动时自动执行一次 `cleanup_inbox()` 并启动 `start_inbox_cleaner()` 守护线程。
+- 「新会话」命令（`handle_commands()`）与空闲超时轮换（`_shared_session_id(..., on_rotate=...)`）均自动触发 `clear_inbox()`。
+- 任务完成后先 `send_card()` 再 `send_outgoing_media()`；若部分回传失败（如权限未开或超大小上限）给出明确错误提示。
+
+#### 3. 修复飞书互动卡片含非 `image_key` 图片语法导致发送失败 `feishu_codex_bridge/feishu.py`
+- 现象：当 AI 回复中包含本机路径的 Markdown 图片语法（如 `![图](/path/to/a.png)`，甚至写在行内反引号里）时，飞书卡片接口会报 `code=230099 / ErrCode: 11310 (the card contains images but no imagekey is passed in)` 并丢弃整张卡片。
+- 修复：
+  - 新增 `_sanitize_card_markdown()`，在 `_md_to_card_elements()` 与 `send_doc_card()` 渲染前把非 `img_` 开头的 Markdown 图片标记改写为安全文本/外链，合法 `img_*` 保持原样。
+  - `send_card()` 调飞书接口返回失败时，自动降级调用 `send_text()` 兜底，避免丢回复。
+
+#### 4. 配置、文档与测试
+- 更新 `config.example.json`、`config.agy.example.json`、`FEISHU_SETUP.md`（补充 `im:resource` 权限）、`README.md`、`AGENTS.md`。
+- 新增 `tests/test_media.py`（11 项用例）与 `tests/test_feishu_doc.py` 卡片图片净化/降级用例（2 项），全套 99 项单元测试全部通过。
+- 实测 `config.agy.json` 与 `config.json` 两个机器人的图片上传/下载与 PDF 文件上传均成功，并已重启 `com.dsh.feishu-bridge` 与 `com.antigravity.feishu-bridge` 上线生效。
