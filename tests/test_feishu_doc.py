@@ -192,3 +192,35 @@ def test_send_card_falls_back_when_doc_block_write_fails(monkeypatch):
     payload = sent_requests[0].request_body.content
     assert "打开飞书文档查看全文" not in payload
     assert "详细排查内容" in json.dumps(json.loads(payload), ensure_ascii=False)
+
+
+def test_sanitize_card_markdown_rewrites_local_and_url_images_keeps_image_key():
+    from feishu_codex_bridge.feishu import _sanitize_card_markdown
+
+    src = (
+        "本地图 ![架构图](/Users/foo/arch.png)，无alt ![](\"/tmp/a.jpg\")，"
+        "外链 ![官网](https://example.com/logo.png)，"
+        "合法飞书图 ![飞书图](img_v3_029abc)"
+    )
+    out = _sanitize_card_markdown(src)
+    assert "![架构图](/Users/foo/arch.png)" not in out
+    assert "🖼️ 架构图" in out
+    assert "[官网](https://example.com/logo.png)" in out
+    assert "![飞书图](img_v3_029abc)" in out
+
+
+def test_send_card_falls_back_to_text_when_card_api_fails(monkeypatch):
+    import feishu_codex_bridge.feishu as feishu_mod
+
+    sent_text = []
+    monkeypatch.setattr(feishu_mod, "send_text", lambda c, cid, txt: sent_text.append(txt))
+
+    mock_client = MagicMock()
+    fail_resp = MagicMock()
+    fail_resp.success.return_value = False
+    fail_resp.code = 230099
+    fail_resp.msg = "Failed to create card content"
+    mock_client.im.v1.message.create.return_value = fail_resp
+
+    send_card(mock_client, "oc_1", "**加粗内容**", config={"auto_create_doc": False})
+    assert sent_text == ["**加粗内容**"]

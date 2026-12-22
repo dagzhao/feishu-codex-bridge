@@ -196,17 +196,40 @@ def _table_to_column_set(rows: list) -> dict:
     return {"tag": "column_set", "flex_mode": "none", "columns": columns}
 
 
+_NON_IMAGE_KEY_MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\((?!img_)([^)\r\n]+)\)")
+
+
+def _sanitize_card_markdown(text: str) -> str:
+    """把卡片 markdown 里非飞书 image_key 的 `![alt](path/url)` 转成安全文案。
+
+    飞书互动卡片会严格校验 `![...](...)`，若括号内不是 `img_` 开头的
+    image_key（即使是本机路径或行内代码里的示例），整张卡片都会报
+    code=230099 / ErrCode 11310 而发送失败。
+    """
+    def _repl(match: re.Match) -> str:
+        alt = match.group(1).strip()
+        target = match.group(2).strip()
+        if target.lower().startswith(("http://", "https://")):
+            return f"[{alt or '图片'}]({target})"
+        name = target.split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        label = alt or name or "图片"
+        return f"🖼️ {label}"
+
+    return _NON_IMAGE_KEY_MD_IMG_RE.sub(_repl, text)
+
+
 def _md_to_card_elements(text: str) -> list:
     """把 markdown 文本转成卡片 elements：文本→markdown 元素，表格→column_set。"""
+    safe_text = _sanitize_card_markdown(text)
     elements = []
-    for kind, data in _split_md_blocks(text):
+    for kind, data in _split_md_blocks(safe_text):
         if kind == "table":
             elements.append(_table_to_column_set(data))
         else:
             content = data.strip()
             if content:
                 elements.append({"tag": "markdown", "content": content})
-    return elements or [{"tag": "markdown", "content": text}]
+    return elements or [{"tag": "markdown", "content": safe_text}]
 
 
 def send_card(
@@ -274,7 +297,12 @@ def send_card(
     )
     response = client.im.v1.message.create(request)
     if not response.success():
-        LOGGER.error("发送卡片失败: code=%s msg=%s", response.code, response.msg)
+        LOGGER.error(
+            "发送卡片失败，降级为纯文本发送: code=%s msg=%s",
+            response.code,
+            response.msg,
+        )
+        send_text(client, chat_id, text)
 
 
 def _extract_doc_title(text: str, default: str = "执行报告") -> str:
@@ -499,6 +527,7 @@ def create_feishu_doc(client: lark.Client, title: str, text: str, open_id: str =
 
 def send_doc_card(client: lark.Client, chat_id: str, doc_url: str, title: str, summary: str) -> None:
     """发送包含飞书云文档跳转按钮的卡片。"""
+    safe_summary = _sanitize_card_markdown(summary)
     card = {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -508,7 +537,7 @@ def send_doc_card(client: lark.Client, chat_id: str, doc_url: str, title: str, s
         "elements": [
             {
                 "tag": "markdown",
-                "content": f"✨ 本次任务内容较长，已为您自动转成飞书云文档，完整排版、目录及代码可直接在线查看。\n\n**核心摘要：**\n{summary}\n\n...",
+                "content": f"✨ 本次任务内容较长，已为您自动转成飞书云文档，完整排版、目录及代码可直接在线查看。\n\n**核心摘要：**\n{safe_summary}\n\n...",
             },
             {"tag": "hr"},
             {
