@@ -40,9 +40,8 @@
   `~/.claude/projects/`（可用 `claude --resume <id>` 在终端打开），dsh 会话
   文件在 `~/.dsh/sessions/`（Web GUI 删除由社区插件
   `dsh-plugin-session-delete` 提供）。
-- **空闲自动结束会话**：`.feishu_sessions.json` 记录各分区 `active_at`；距
-  上次消息超过 `session_idle_timeout_min`（默认 0 = 不启用）时，下一条消息
-  自动轮换全新会话 id；未超时沿用同一会话。
+- **空闲自动结束会话**：`.feishu_sessions.json` 记录各分区 `active_at` 与最近 1 个旧会话 `previous`；距上次消息超过 `session_idle_timeout_min`（默认 0 = 不启用）时，下一条消息把旧会话记为 `previous` 并自动轮换全新会话 id；未超时沿用同一会话。
+- **恢复上一个会话（`/before`）**：支持 `/before`（以及 `/before <续聊内容>`、中文别名「上一个会话」等），在当前会话与 `previous` 之间轮换切换；若当前会话已空闲超时尚未轮换，则先刷新 `active_at` 重新激活。
 
 ## 常用命令
 

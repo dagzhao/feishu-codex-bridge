@@ -527,3 +527,227 @@ def test_single_instance_guard(tmp_path, monkeypatch):
     # 锁仍被持有 → 第二次拒绝
     with pytest.raises(SystemExit):
         bridge_mod._acquire_single_instance()
+
+
+def test_before_restores_session_after_reset(tmp_path, monkeypatch):
+    """发送 /new 后直接发 /before，可立即切回上一个会话；连续 /new 不丢历史。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", tmp_path / ".feishu_sessions.json")
+    dsh = get_backend({"backend": "dsh"})
+
+    sid1 = bridge_mod._shared_session_id(dsh, title="第一轮讨论路由器")
+    assert bridge_mod.handle_commands("/new", dsh) == "🆕 已开启新会话：下次对话将使用全新上下文。"
+    # 连续两次 /new 不应破坏已保存的历史
+    assert bridge_mod.handle_commands("/new", dsh) == "🆕 已开启新会话：下次对话将使用全新上下文。"
+
+    reply = bridge_mod.handle_commands("/before", dsh)
+    assert "已切回上一个会话" in reply
+    assert sid1 in reply
+    assert "第一轮讨论路由器" in reply
+    assert bridge_mod._shared_session_id(dsh) == sid1
+
+
+def test_before_toggles_between_current_and_previous_only(tmp_path, monkeypatch):
+    """只保留最近 1 个上一个会话，多次 /before 在当前与上一个之间轮换切换。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+
+    map_file = tmp_path / ".feishu_sessions.json"
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", map_file)
+    claude = get_backend({"backend": "claude"})
+
+    # 没有任何历史时直接 /before
+    assert "没有可切换的上一个会话记录" in bridge_mod.handle_commands("/before", claude)
+
+    s1 = bridge_mod._shared_session_id(claude, title="会话一")
+    bridge_mod._reset_shared_session(claude)
+    s2 = bridge_mod._shared_session_id(claude, title="会话二")
+    bridge_mod._reset_shared_session(claude)
+    s3 = bridge_mod._shared_session_id(claude, title="会话三")
+    assert len({s1, s2, s3}) == 3
+
+    # 仅保留最近 1 个上一个会话（S2），不保存 S1，也不再写 history 列表
+    saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+    assert "history" not in saved
+    assert saved["id"] == s3
+    assert saved["previous"]["id"] == s2
+
+    # 第 1 次 /Before（大小写不敏感）→ S3 切到 S2（previous 变为 S3）
+    r1 = bridge_mod.handle_commands("/Before", claude)
+    assert "已切回上一个会话" in r1
+    assert "会话二" in r1
+    assert bridge_mod._shared_session_id(claude) == s2
+
+    # 第 2 次中文别名 → S2 切回 S3（两会话之间轮换，不会退到 S1）
+    r2 = bridge_mod.handle_commands("上一个会话", claude)
+    assert "已切回上一个会话" in r2
+    assert "会话三" in r2
+    assert bridge_mod._shared_session_id(claude) == s3
+
+    # 第 3 次再切 → S3 回到 S2
+    r3 = bridge_mod.handle_commands("/before", claude)
+    assert "已切回上一个会话" in r3
+    assert "会话二" in r3
+    assert bridge_mod._shared_session_id(claude) == s2
+
+
+def test_before_migrates_legacy_history_list_to_single_previous(tmp_path, monkeypatch):
+    """兼容旧版 history 列表格式：自动只保留最近 1 条为 previous 并清理 history。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+
+    map_file = tmp_path / ".feishu_sessions.json"
+    s0 = "00000000-0000-4000-8000-000000000000"
+    s1 = "11111111-1111-4111-8111-111111111111"
+    s2 = "22222222-2222-4222-8222-222222222222"
+    map_file.write_text(
+        json.dumps(
+            {
+                "sessions": {
+                    "agy": {
+                        "id": s2,
+                        "active_at": time.time(),
+                        "title": "当前会话",
+                        "history": [
+                            {"id": s0, "title": "更早会话"},
+                            {"id": s1, "title": "上一个会话"},
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", map_file)
+    agy = get_backend({"backend": "agy"})
+
+    reply = bridge_mod.handle_commands("/before", agy)
+    assert "上一个会话" in reply
+    saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["agy"]
+    assert "history" not in saved
+    assert saved["id"] == s1
+    assert saved["previous"]["id"] == s2
+
+
+def test_before_after_idle_timeout_both_paths(tmp_path, monkeypatch):
+    """空闲超时后的两种路径：超时后先发 /before 重新激活；超时后已开新会话再发 /before 切回旧会话。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+
+    map_file = tmp_path / ".feishu_sessions.json"
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", map_file)
+    claude = get_backend({"backend": "claude"})
+
+    s0 = bridge_mod._shared_session_id(claude, idle_timeout_sec=600, title="更早会话")
+    bridge_mod._reset_shared_session(claude)
+    s1 = bridge_mod._shared_session_id(claude, idle_timeout_sec=600, title="刚超时会话")
+
+    # 路径 A：S1 已空闲超时但还没发新消息 → 发 /before 直接重新激活 S1
+    data = json.loads(map_file.read_text(encoding="utf-8"))
+    data["sessions"]["claude"]["active_at"] = time.time() - 700
+    map_file.write_text(json.dumps(data), encoding="utf-8")
+
+    r_reactivate = bridge_mod.handle_commands("/before", claude, idle_timeout_sec=600)
+    assert "已重新激活" in r_reactivate
+    assert "刚超时会话" in r_reactivate
+    assert bridge_mod._shared_session_id(claude, idle_timeout_sec=600) == s1
+
+    # 紧接着再发一次 /before（此时 S1 未超时）→ 退回到 S0
+    r_prev = bridge_mod.handle_commands("/before", claude, idle_timeout_sec=600)
+    assert "已切回上一个会话" in r_prev
+    assert bridge_mod._shared_session_id(claude, idle_timeout_sec=600) == s0
+
+    # 路径 B：S0 空闲超时后直接发消息自动轮换为 S2 → 再发 /before 切回 S0
+    data = json.loads(map_file.read_text(encoding="utf-8"))
+    data["sessions"]["claude"]["active_at"] = time.time() - 700
+    map_file.write_text(json.dumps(data), encoding="utf-8")
+
+    s2 = bridge_mod._shared_session_id(claude, idle_timeout_sec=600, title="自动轮换新会话")
+    assert s2 != s0
+    r_back = bridge_mod.handle_commands("/before", claude, idle_timeout_sec=600)
+    assert "已切回上一个会话" in r_back
+    assert bridge_mod._shared_session_id(claude, idle_timeout_sec=600) == s0
+
+
+def test_before_with_agy_callback_preserves_history(tmp_path, monkeypatch):
+    """agy 后端首轮回传 conversation_id 时不覆盖 history 与 title，/before 可切回旧会话。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", tmp_path / ".feishu_sessions.json")
+    agy = get_backend({"backend": "agy"})
+
+    cid1 = "11111111-1111-4111-8111-111111111111"
+    cid2 = "22222222-2222-4222-8222-222222222222"
+
+    # 首轮 agy：_shared_session_id 返回 ""，随后 _update_session_id 写入真实 UUID
+    assert bridge_mod._shared_session_id(agy, title="拔牙咨询") == ""
+    bridge_mod._update_session_id(agy, cid1)
+    assert bridge_mod._shared_session_id(agy) == cid1
+
+    # /new 后开第二轮 agy
+    bridge_mod._reset_shared_session(agy)
+    assert bridge_mod._shared_session_id(agy, title="新话题") == ""
+    bridge_mod._update_session_id(agy, cid2)
+    assert bridge_mod._shared_session_id(agy) == cid2
+
+    # /before 切回 cid1
+    reply = bridge_mod.handle_commands("/before", agy)
+    assert "已切回上一个会话" in reply
+    assert "拔牙咨询" in reply
+    assert bridge_mod._shared_session_id(agy) == cid1
+
+
+def test_handle_message_before_inline_prompt(tmp_path, monkeypatch):
+    """/before <正文> 切回上一个会话并直接用剥离前缀后的正文续聊；无历史时不调用后端。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+    from feishu_codex_bridge.bridge import handle_message
+
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", tmp_path / ".feishu_sessions.json")
+    claude = get_backend({"backend": "claude"})
+
+    calls = []
+    sent_texts = []
+    cards = []
+
+    def fake_run_task(backend, config, prompt, **kwargs):
+        calls.append({"prompt": prompt, "session_id": kwargs.get("session_id")})
+        return "续聊结果"
+
+    monkeypatch.setattr(bridge_mod, "run_task", fake_run_task)
+    monkeypatch.setattr(
+        bridge_mod, "send_text", lambda client, chat_id, text: sent_texts.append(text)
+    )
+    monkeypatch.setattr(
+        bridge_mod,
+        "send_card",
+        lambda client, chat_id, text, title=None, **kwargs: cards.append((text, title)),
+    )
+
+    config = {
+        "backend": "claude",
+        "workdir": str(tmp_path),
+        "allowed_open_ids": ["ou_test"],
+    }
+
+    # 无历史时发 "/before 接着说"：不触发后端调用
+    handle_message(make_event("/before 接着说"), config, object())
+    assert calls == []
+    assert any("没有可切换的上一个会话记录" in t for t in sent_texts)
+
+    # 创建 S1 -> /new -> S2 -> 发 "/before 接着刚才的问题"
+    s1 = bridge_mod._shared_session_id(claude, title="老话题")
+    bridge_mod._reset_shared_session(claude)
+    s2 = bridge_mod._shared_session_id(claude, title="临时话题")
+    assert s2 != s1
+
+    sent_texts.clear()
+    handle_message(make_event("/before 接着刚才的问题"), config, object())
+    assert len(calls) == 1
+    assert calls[0]["session_id"] == s1
+    assert calls[0]["prompt"] == "接着刚才的问题"
+    assert any("已切回上一个会话" in t for t in sent_texts)
+    assert cards and cards[0][0] == "续聊结果"

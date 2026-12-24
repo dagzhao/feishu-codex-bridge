@@ -4,9 +4,11 @@ import fcntl
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -73,6 +75,20 @@ _CLEAR_CMDS = (
     "/clear",
 )
 
+_BEFORE_CMDS = (
+    "/before",
+    "上一个会话",
+    "上一会话",
+    "上一个对话",
+    "上一对话",
+    "回到上一个会话",
+    "继续上一个会话",
+    "恢复上一个会话",
+    "恢复会话",
+)
+
+_BEFORE_PREFIX_RE = re.compile(r"^/before(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
 _SESSION_MAP_FILE = Path(__file__).resolve().parent.parent / ".feishu_sessions.json"
 _SESSIONS_KEY = "sessions"
 _SHARED_SESSION_KEY = "shared"
@@ -82,6 +98,7 @@ _PID_FILE = Path(__file__).resolve().parent.parent / ".bridge.pid"
 _PID_LOCK_FH = None
 
 _RUN_LOCK = threading.Lock()
+_SESSION_FILE_LOCK = threading.Lock()
 
 
 def set_instance(instance: str = "") -> None:
@@ -179,12 +196,111 @@ def _load_session_map() -> dict:
 
 
 def _save_session_map(data: dict) -> None:
+    tmp = _SESSION_MAP_FILE.with_name(f"{_SESSION_MAP_FILE.name}.tmp.{os.getpid()}")
     try:
-        _SESSION_MAP_FILE.write_text(
+        tmp.write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        os.replace(tmp, _SESSION_MAP_FILE)
     except OSError:
         LOGGER.exception("保存会话映射失败")
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _clean_session_title(text: Optional[str], max_len: int = 40) -> str:
+    """把消息正文整理成单行简短摘要，用于 /before 提示。"""
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+def _make_session_ref(
+    backend: Backend,
+    sid: Optional[str],
+    active_at: Optional[float] = None,
+    title: Optional[str] = None,
+) -> Optional[dict]:
+    """把合法会话元信息规范化为单条引用字典；无效 id 返回 None。"""
+    sid_str = str(sid or "").strip()
+    if not sid_str or not backend.looks_like(sid_str):
+        return None
+    item: dict = {"id": sid_str}
+    if active_at is not None:
+        item["active_at"] = active_at
+    cleaned_title = _clean_session_title(title)
+    if cleaned_title:
+        item["title"] = cleaned_title
+    return item
+
+
+def _normalize_previous(entry: object, backend: Backend) -> Optional[dict]:
+    """读取后端分区里的「上一个会话」（仅保留最近 1 条，兼容旧 history 字段迁移）。"""
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get("previous")
+    if isinstance(raw, str):
+        return _make_session_ref(backend, raw)
+    if isinstance(raw, dict):
+        return _make_session_ref(
+            backend, raw.get("id"), raw.get("active_at"), raw.get("title")
+        )
+    # 兼容从旧版 history 列表平滑迁移：只取最近 1 条合法会话
+    legacy_history = entry.get("history")
+    if isinstance(legacy_history, list):
+        for item in reversed(legacy_history):
+            if isinstance(item, str):
+                ref = _make_session_ref(backend, item)
+            elif isinstance(item, dict):
+                ref = _make_session_ref(
+                    backend, item.get("id"), item.get("active_at"), item.get("title")
+                )
+            else:
+                ref = None
+            if ref is not None:
+                return ref
+    return None
+
+
+def _format_session_entry(
+    sid: str,
+    active_at: Optional[float],
+    title: Optional[str],
+    previous: Optional[dict],
+) -> dict:
+    """构造单后端的会话映射条目（仅保存当前会话与最近 1 个上一个会话）。"""
+    entry: dict = {"id": sid, "active_at": active_at}
+    cleaned_title = _clean_session_title(title)
+    if cleaned_title:
+        entry["title"] = cleaned_title
+    if previous and previous.get("id") and previous.get("id") != sid:
+        entry["previous"] = previous
+    return entry
+
+
+def _format_session_hint(
+    sid: str,
+    active_at: Optional[float] = None,
+    title: Optional[str] = None,
+) -> str:
+    """把会话元信息格式化为飞书可读提示。"""
+    short_id = sid if len(sid) <= 24 else f"{sid[:8]}…"
+    time_part = ""
+    if active_at is not None:
+        try:
+            time_part = f"（{datetime.fromtimestamp(float(active_at)).strftime('%m-%d %H:%M')}）"
+        except (TypeError, ValueError, OSError):
+            time_part = ""
+    lines = [f"• 会话 ID：{short_id}{time_part}"]
+    cleaned_title = _clean_session_title(title)
+    if cleaned_title:
+        lines.append(f"• 最近消息：{cleaned_title}")
+    return "\n".join(lines)
 
 
 def _migrate_legacy_map(data: dict) -> dict:
@@ -214,41 +330,53 @@ def _shared_session_id(
     idle_timeout_sec: Optional[float] = None,
     *,
     on_rotate: Optional[Callable[[], None]] = None,
+    title: Optional[str] = None,
 ) -> str:
     """读取（或创建）当前后端共用的固定会话 id。
 
-    idle_timeout_sec 非空时：距上次消息超过该时长 → 自动轮换到全新会话 id
-    （旧会话结束，并触发 on_rotate 回调清理临时附件）；未超时 → 沿用并刷新
-    active_at。为 None 则永不因空闲轮换（只有「新会话」命令强制重置）。
-    分区内格式不符当前后端的脏数据视为无效并重建。调用方需持有 _RUN_LOCK
-    （同一会话不能并发写）。
+    idle_timeout_sec 非空时：距上次消息超过该时长 → 把旧会话记为 previous
+    并自动轮换到全新会话 id（旧会话结束，并触发 on_rotate 回调清理临时附件）；
+    未超时 → 沿用并刷新 active_at。为 None 则永不因空闲轮换（只有「新会话」
+    命令强制重置）。分区内格式不符当前后端的脏数据视为无效并重建。调用方需
+    持有 _RUN_LOCK（同一会话不能并发写）。
     """
-    data = _migrate_legacy_map(_load_session_map())
-    sessions = data.setdefault(_SESSIONS_KEY, {})
-    now = time.time()
-    entry = sessions.get(backend.name)
-    sid = None
-    last = None
-    if isinstance(entry, dict):
-        sid = entry.get("id")
-        last = entry.get("active_at")
-    if sid and not backend.looks_like(str(sid)):
-        LOGGER.warning("会话 id %r 不符合 %s 后端格式，视为无效并重建", sid, backend.name)
-        sid = None
     rotated = False
-    if sid and idle_timeout_sec and last is not None:
-        try:
-            idle = now - float(last)
-        except (TypeError, ValueError):
-            idle = 0.0
-        if idle > idle_timeout_sec:
-            LOGGER.info("会话空闲 %.0f 秒（>%.0f），自动开启新会话", idle, idle_timeout_sec)
+    with _SESSION_FILE_LOCK:
+        data = _migrate_legacy_map(_load_session_map())
+        sessions = data.setdefault(_SESSIONS_KEY, {})
+        now = time.time()
+        entry = sessions.get(backend.name)
+        sid = None
+        last = None
+        old_title = ""
+        previous: Optional[dict] = None
+        if isinstance(entry, dict):
+            sid = entry.get("id")
+            last = entry.get("active_at")
+            old_title = _clean_session_title(entry.get("title"))
+            previous = _normalize_previous(entry, backend)
+        if sid and not backend.looks_like(str(sid)):
+            LOGGER.warning("会话 id %r 不符合 %s 后端格式，视为无效并重建", sid, backend.name)
             sid = None
-            rotated = True
-    if not sid:
-        sid = backend.new_session_id()
-    sessions[backend.name] = {"id": sid, "active_at": now}
-    _save_session_map(data)
+            old_title = ""
+        if sid and idle_timeout_sec and last is not None:
+            try:
+                idle = now - float(last)
+            except (TypeError, ValueError):
+                idle = 0.0
+            if idle > idle_timeout_sec:
+                LOGGER.info("会话空闲 %.0f 秒（>%.0f），自动开启新会话", idle, idle_timeout_sec)
+                previous = _make_session_ref(backend, str(sid), last, old_title) or previous
+                sid = None
+                old_title = ""
+                rotated = True
+        if not sid:
+            sid = backend.new_session_id()
+            cur_title = _clean_session_title(title)
+        else:
+            cur_title = _clean_session_title(title) or old_title
+        sessions[backend.name] = _format_session_entry(sid, now, cur_title, previous)
+        _save_session_map(data)
     if rotated and on_rotate is not None:
         try:
             on_rotate()
@@ -257,17 +385,125 @@ def _shared_session_id(
     return sid
 
 
+def _update_session_id(backend: Backend, sid: str) -> None:
+    """后端回传真实会话 id 时更新映射，同时保留 previous 与标题。"""
+    sid_str = str(sid or "").strip()
+    if not sid_str:
+        return
+    with _SESSION_FILE_LOCK:
+        data = _migrate_legacy_map(_load_session_map())
+        sessions = data.setdefault(_SESSIONS_KEY, {})
+        entry = sessions.get(backend.name)
+        old_sid = None
+        old_active = None
+        old_title = ""
+        previous: Optional[dict] = None
+        if isinstance(entry, dict):
+            old_sid = entry.get("id")
+            old_active = entry.get("active_at")
+            old_title = _clean_session_title(entry.get("title"))
+            previous = _normalize_previous(entry, backend)
+        if old_sid == sid_str:
+            return
+        old_ref = _make_session_ref(backend, old_sid, old_active, old_title)
+        if old_ref is not None:
+            previous = old_ref
+        if previous and previous.get("id") == sid_str:
+            previous = None
+        sessions[backend.name] = _format_session_entry(
+            sid_str, time.time(), old_title, previous
+        )
+        _save_session_map(data)
+
+
 def _reset_shared_session(backend: Backend) -> None:
-    """重置当前后端的共用会话映射（轮换 id）；其它后端分区保留。
+    """重置当前后端的共用会话映射（把当前会话记为 previous）；其它后端分区保留。
 
     旧会话文件（claude 在 ~/.claude/projects，dsh 在 ~/.dsh/sessions）
     由各自侧管理，桥接层不删任何会话文件。
     """
-    data = _migrate_legacy_map(_load_session_map())
-    sessions = data.get(_SESSIONS_KEY) or {}
-    sessions.pop(backend.name, None)
-    data[_SESSIONS_KEY] = sessions
-    _save_session_map(data)
+    with _SESSION_FILE_LOCK:
+        data = _migrate_legacy_map(_load_session_map())
+        sessions = data.setdefault(_SESSIONS_KEY, {})
+        entry = sessions.get(backend.name)
+        previous: Optional[dict] = None
+        if isinstance(entry, dict):
+            previous = _normalize_previous(entry, backend)
+            old_ref = _make_session_ref(
+                backend, entry.get("id"), entry.get("active_at"), entry.get("title")
+            )
+            if old_ref is not None:
+                previous = old_ref
+        if previous is not None:
+            sessions[backend.name] = _format_session_entry("", None, "", previous)
+        else:
+            sessions.pop(backend.name, None)
+        data[_SESSIONS_KEY] = sessions
+        _save_session_map(data)
+
+
+def _restore_previous_session(
+    backend: Backend,
+    idle_timeout_sec: Optional[float] = None,
+) -> Optional[dict]:
+    """在当前会话与上一个会话之间轮换切换。
+
+    两种场景自动适配：
+    1. 当前会话已超过 idle_timeout_sec（惰性过期，尚未真正轮换）：
+       当前会话本身即「刚结束的上一个会话」，刷新其 active_at 重新激活；
+    2. 否则把当前会话与 previous 互换（再次发 /before 可切回原会话）。
+    返回包含 id / active_at / title / mode 的字典；无可恢复会话时返回 None。
+    """
+    with _SESSION_FILE_LOCK:
+        data = _migrate_legacy_map(_load_session_map())
+        sessions = data.setdefault(_SESSIONS_KEY, {})
+        entry = sessions.get(backend.name)
+        if not isinstance(entry, dict):
+            return None
+        cur_sid = str(entry.get("id") or "").strip()
+        cur_active = entry.get("active_at")
+        cur_title = _clean_session_title(entry.get("title"))
+        previous = _normalize_previous(entry, backend)
+        now = time.time()
+
+        if cur_sid and not backend.looks_like(cur_sid):
+            cur_sid = ""
+
+        # 场景 1：当前会话已因空闲超时在逻辑上结束 → 重新激活它
+        if cur_sid and idle_timeout_sec and cur_active is not None:
+            try:
+                idle = now - float(cur_active)
+            except (TypeError, ValueError):
+                idle = 0.0
+            if idle > idle_timeout_sec:
+                sessions[backend.name] = _format_session_entry(
+                    cur_sid, now, cur_title, previous
+                )
+                _save_session_map(data)
+                return {
+                    "id": cur_sid,
+                    "active_at": cur_active,
+                    "title": cur_title,
+                    "mode": "reactivated",
+                }
+
+        # 场景 2：当前会话与 previous 互换（仅在最近两个会话之间轮换）
+        if previous is None or previous["id"] == cur_sid:
+            return None
+        next_previous = _make_session_ref(backend, cur_sid, cur_active, cur_title)
+        prev_sid = previous["id"]
+        prev_active = previous.get("active_at")
+        prev_title = _clean_session_title(previous.get("title"))
+        sessions[backend.name] = _format_session_entry(
+            prev_sid, now, prev_title, next_previous
+        )
+        _save_session_map(data)
+        return {
+            "id": prev_sid,
+            "active_at": prev_active,
+            "title": prev_title,
+            "mode": "restored",
+        }
 
 
 def _media_settings(config: dict) -> dict:
@@ -281,23 +517,71 @@ def _media_settings(config: dict) -> dict:
     }
 
 
+def _parse_before_command(prompt: str) -> tuple[bool, str]:
+    """解析 /before 及中文别名命令，返回 (是否命中, 附带的续聊正文)。"""
+    stripped = (prompt or "").strip()
+    if not stripped:
+        return False, ""
+    if stripped.lower() in _BEFORE_CMDS:
+        return True, ""
+    m = _BEFORE_PREFIX_RE.match(stripped)
+    if m:
+        return True, (m.group(1) or "").strip()
+    return False, ""
+
+
+def _format_before_reply(
+    restored: Optional[dict],
+    *,
+    has_follow_up: bool = False,
+) -> str:
+    """生成 /before 命令的飞书反馈文案。"""
+    if restored is None:
+        if has_follow_up:
+            return "ℹ️ 当前没有可切换的上一个会话记录，本次消息未发送。"
+        return "ℹ️ 当前没有可切换的上一个会话记录。"
+    header = (
+        "🔄 已恢复上一个会话（此前因空闲超时已结束，现已重新激活）："
+        if restored.get("mode") == "reactivated"
+        else "🔄 已切回上一个会话："
+    )
+    details = _format_session_hint(
+        restored["id"], restored.get("active_at"), restored.get("title")
+    )
+    footer = (
+        "正在该会话上下文中继续处理你的消息…"
+        if has_follow_up
+        else "接下来的消息将继续该会话上下文。"
+    )
+    return f"{header}\n{details}\n{footer}"
+
+
 def handle_commands(
     prompt: str,
     backend: Backend,
     workdir: Optional[str] = None,
+    idle_timeout_sec: Optional[float] = None,
 ) -> Optional[str]:
     """处理会话管理命令；返回回复文本，非命令消息返回 None。
 
-    「新会话」删除当前后端的共用会话映射（轮换 id）并清空该工作区的
-    飞书临时附件缓存，下次对话走全新上下文；旧会话文件由各自后端侧保留，
-    桥接层不删任何会话。
+    - 「新会话」/ `/new`：把当前会话记为上一个会话并清空当前会话映射，同时
+      清空该工作区的飞书临时附件缓存，下次对话走全新上下文；旧会话文件由
+      各自后端侧保留，桥接层不删任何会话。
+    - `/before` / 「上一个会话」：在当前会话与上一个会话之间轮换切换（若当前
+      会话已空闲超时尚未轮换，则先重新激活），后续消息继续对应会话上下文。
     """
     prompt = prompt.strip()
-    if prompt in _CLEAR_CMDS:
+    if prompt.lower() in _CLEAR_CMDS:
         _reset_shared_session(backend)
         if workdir:
             clear_inbox(workdir)
         return "🆕 已开启新会话：下次对话将使用全新上下文。"
+    is_before, rest = _parse_before_command(prompt)
+    if is_before and not rest:
+        restored = _restore_previous_session(
+            backend, idle_timeout_sec=idle_timeout_sec
+        )
+        return _format_before_reply(restored)
     return None
 
 
@@ -329,12 +613,32 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
     open_id = open_id_of(event)
     workdir = config.get("workdir", "")
 
+    # 默认永不因空闲自动轮换（session_idle_timeout_min 配置 > 0 时才按
+    # 分钟数空闲轮换）；只有「新会话」等命令才强制轮换全新上下文。
+    idle_min = float(config.get("session_idle_timeout_min", 0) or 0)
+    idle_sec = idle_min * 60 if idle_min > 0 else None
+
     if not attachments:
-        command_reply = handle_commands(text, backend, workdir=workdir)
+        command_reply = handle_commands(
+            text, backend, workdir=workdir, idle_timeout_sec=idle_sec
+        )
         if command_reply is not None:
             LOGGER.info("命令处理: open_id=%s 命令=%s", open_id, text.strip()[:50])
             send_text(client, chat_id, command_reply)
             return
+
+    is_before, follow_up = _parse_before_command(text)
+    if is_before and (follow_up or attachments):
+        restored = _restore_previous_session(backend, idle_timeout_sec=idle_sec)
+        send_text(client, chat_id, _format_before_reply(restored, has_follow_up=True))
+        if restored is None:
+            return
+        LOGGER.info(
+            "命令处理: open_id=%s 命令=/before(续聊) target=%s",
+            open_id,
+            restored["id"],
+        )
+        text = follow_up
 
     media_cfg = _media_settings(config)
     downloaded = []
@@ -377,21 +681,8 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
             LOGGER.exception("发送过程提示失败")
 
     # 所有消息共用同一会话，串行执行避免并发写入互相覆盖上下文。
-    # 默认永不因空闲自动轮换（session_idle_timeout_min 配置 > 0 时才按
-    # 分钟数空闲轮换）；只有「新会话」等命令才强制轮换全新上下文。
-    idle_min = float(config.get("session_idle_timeout_min", 0) or 0)
-    idle_sec = idle_min * 60 if idle_min > 0 else None
-
     def _on_session_id(sid: str) -> None:
-        if not sid:
-            return
-        data = _migrate_legacy_map(_load_session_map())
-        sessions = data.setdefault(_SESSIONS_KEY, {})
-        entry = sessions.get(backend.name)
-        if isinstance(entry, dict) and entry.get("id") == sid:
-            return
-        sessions[backend.name] = {"id": sid, "active_at": time.time()}
-        _save_session_map(data)
+        _update_session_id(backend, sid)
 
     downloaded_paths = [d.path for d in downloaded]
 
@@ -413,6 +704,7 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
                     backend,
                     idle_timeout_sec=idle_sec,
                     on_rotate=_on_session_rotate,
+                    title=text or ack_summary,
                 ),
                 on_session_id=_on_session_id,
             )
