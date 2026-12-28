@@ -32,15 +32,19 @@ def open_id_of(event: P2ImMessageReceiveV1) -> str:
     return _open_id_of(event)
 
 
-def is_allowed(event: P2ImMessageReceiveV1, config: dict) -> bool:
-    open_id = _open_id_of(event)
-    chat_id = event.event.message.chat_id or ""
+def is_allowed_ids(open_id: str, chat_id: str, config: dict) -> bool:
     allow_ids = set(config.get("allowed_open_ids", []))
     allow_chats = set(config.get("allowed_chat_ids", []))
     if (not allow_ids and not allow_chats) or open_id in allow_ids or chat_id in allow_chats:
         return True
     LOGGER.warning("拒绝未授权消息: open_id=%s chat_id=%s", open_id, chat_id)
     return False
+
+
+def is_allowed(event: P2ImMessageReceiveV1, config: dict) -> bool:
+    open_id = _open_id_of(event)
+    chat_id = event.event.message.chat_id or ""
+    return is_allowed_ids(open_id, chat_id, config)
 
 
 def _post_to_text(parsed: dict) -> str:
@@ -232,56 +236,62 @@ def _md_to_card_elements(text: str) -> list:
     return elements or [{"tag": "markdown", "content": safe_text}]
 
 
-def send_card(
+def _session_action_column(
+    label: str,
+    cmd: str,
+    icon_token: str,
+    btn_type: str = "text",
+) -> dict:
+    """构造卡片 JSON 2.0 底部会话操作按钮所在的单列。"""
+    return {
+        "tag": "column",
+        "width": "auto",
+        "elements": [
+            {
+                "tag": "button",
+                "type": btn_type,
+                "size": "small",
+                "text": {"tag": "plain_text", "content": label},
+                "icon": {"tag": "standard_icon", "token": icon_token},
+                "behaviors": [{"type": "callback", "value": {"cmd": cmd}}],
+            }
+        ],
+    }
+
+
+def build_session_action_elements(
+    *,
+    include_new: bool = True,
+    include_before: bool = True,
+    extra_columns: list[dict] | None = None,
+) -> list[dict]:
+    """构造卡片 JSON 2.0 底部的分割线与轻量化会话操作按钮行。"""
+    columns: list[dict] = list(extra_columns or [])
+    if include_new:
+        columns.append(_session_action_column("新建对话", "/new", "add-chat_outlined"))
+    if include_before:
+        columns.append(_session_action_column("上一会话", "/before", "chat-history_outlined"))
+    if not columns:
+        return []
+    return [
+        {"tag": "hr"},
+        {
+            "tag": "column_set",
+            "flex_mode": "flow",
+            "horizontal_spacing": "default",
+            "columns": columns,
+        },
+    ]
+
+
+def _send_interactive_card(
     client: lark.Client,
     chat_id: str,
-    text: str,
-    title: str = "🤖 DSH 执行结果",
-    open_id: str = "",
-    config: dict | None = None,
-) -> None:
-    """用飞书消息卡片发送内容，markdown 会被渲染（表格转 column_set 多列组件）。
-
-    - 文本较短（<= doc_threshold）：直接渲染单张卡片。
-    - 文本较长（> doc_threshold 且 auto_create_doc 为真）：自动创建飞书云文档，并在卡片中展示摘要与直接查看按钮。
-    - 若云文档创建失败：默认降级为单张完整卡片发送（不分页打扰），若配置 chunk_on_fallback 为真才分段。
-    """
-    config = config or {}
-    doc_threshold = int(config.get("doc_threshold", 1500))
-    auto_create_doc = config.get("auto_create_doc", True)
-    chunk_on_fallback = config.get("chunk_on_fallback", False)
-
-    if len(text) > doc_threshold and auto_create_doc:
-        try:
-            doc_title = _extract_doc_title(text, default=title)
-            doc_id, doc_url = create_feishu_doc(client, doc_title, text, open_id=open_id)
-            summary = text.strip()[:350].rstrip()
-            send_doc_card(client, chat_id, doc_url, title, summary)
-            LOGGER.info("已成功生成飞书云文档并投递卡片: doc_id=%s doc_url=%s", doc_id, doc_url)
-            return
-        except Exception as e:
-            LOGGER.warning("自动创建飞书文档失败（将回退为单张完整卡片，不分页）: %s", e)
-            if chunk_on_fallback:
-                send_chunked_cards(client, chat_id, text, title=title, chunk_size=doc_threshold)
-                return
-
-    elements = _md_to_card_elements(text)
-    has_md = any(
-        e["tag"] == "column_set" or any(seg in e.get("content", "") for seg in ("**", "`", "#", "- ", "* ", "> "))
-        for e in elements
-    )
-    if not has_md and all(e["tag"] == "markdown" for e in elements):
-        send_text(client, chat_id, text)
-        return
-    # content 只放 card 对象本身（不含 msg_type；msg_type 在请求体独立字段）
-    card = {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "title": {"tag": "plain_text", "content": title},
-            "template": "blue",
-        },
-        "elements": elements,
-    }
+    card: dict,
+    *,
+    fallback_text: str | None = None,
+) -> bool:
+    """发送飞书交互卡片；失败时按需降级为纯文本。"""
     content = json.dumps(card, ensure_ascii=False)
     request = (
         lark.im.v1.CreateMessageRequest.builder()
@@ -296,13 +306,130 @@ def send_card(
         .build()
     )
     response = client.im.v1.message.create(request)
-    if not response.success():
-        LOGGER.error(
-            "发送卡片失败，降级为纯文本发送: code=%s msg=%s",
-            response.code,
-            response.msg,
+    if response.success():
+        return True
+    LOGGER.error(
+        "发送卡片失败%s: code=%s msg=%s",
+        "，降级为纯文本发送" if fallback_text is not None else "",
+        response.code,
+        response.msg,
+    )
+    if fallback_text is not None:
+        send_text(client, chat_id, fallback_text)
+    return False
+
+
+def send_action_card(
+    client: lark.Client,
+    chat_id: str,
+    text: str,
+    *,
+    include_new: bool = True,
+    include_before: bool = True,
+    title: str = "",
+) -> None:
+    """发送带轻量化会话操作按钮的简洁状态卡片（Card JSON 2.0）。"""
+    safe_text = _sanitize_card_markdown(text)
+    elements: list[dict] = [{"tag": "markdown", "content": safe_text}]
+    elements.extend(
+        build_session_action_elements(
+            include_new=include_new,
+            include_before=include_before,
         )
+    )
+    card: dict = {
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "fill"},
+        "body": {"elements": elements},
+    }
+    if title:
+        card["header"] = {
+            "title": {"tag": "plain_text", "content": title},
+            "template": "blue",
+        }
+    _send_interactive_card(client, chat_id, card, fallback_text=text)
+
+
+def send_card(
+    client: lark.Client,
+    chat_id: str,
+    text: str,
+    title: str = "🤖 DSH 执行结果",
+    open_id: str = "",
+    config: dict | None = None,
+) -> None:
+    """用飞书消息卡片发送内容，markdown 会被渲染（表格转 column_set 多列组件）。
+
+    - 文本较短（<= doc_threshold）：直接渲染单张卡片。
+    - 文本较长（> doc_threshold 且 auto_create_doc 为真）：自动创建飞书云文档，并在卡片中展示摘要与直接查看按钮。
+    - 若云文档创建失败：默认降级为单张完整卡片发送（不分页打扰），若配置 chunk_on_fallback 为真才分段。
+    - 若配置 card_session_actions 为真：升级为 Card JSON 2.0 并在底部附加轻量化「新建对话 / 上一会话」按钮（纯文本也走卡片渲染）。
+    """
+    config = config or {}
+    doc_threshold = int(config.get("doc_threshold", 1500))
+    auto_create_doc = config.get("auto_create_doc", True)
+    chunk_on_fallback = config.get("chunk_on_fallback", False)
+    show_session_actions = bool(config.get("card_session_actions", False))
+
+    if len(text) > doc_threshold and auto_create_doc:
+        try:
+            doc_title = _extract_doc_title(text, default=title)
+            doc_id, doc_url = create_feishu_doc(client, doc_title, text, open_id=open_id)
+            summary = text.strip()[:350].rstrip()
+            send_doc_card(
+                client,
+                chat_id,
+                doc_url,
+                title,
+                summary,
+                show_session_actions=show_session_actions,
+            )
+            LOGGER.info("已成功生成飞书云文档并投递卡片: doc_id=%s doc_url=%s", doc_id, doc_url)
+            return
+        except Exception as e:
+            LOGGER.warning("自动创建飞书文档失败（将回退为单张完整卡片，不分页）: %s", e)
+            if chunk_on_fallback:
+                send_chunked_cards(
+                    client,
+                    chat_id,
+                    text,
+                    title=title,
+                    chunk_size=doc_threshold,
+                    show_session_actions=show_session_actions,
+                )
+                return
+
+    elements = _md_to_card_elements(text)
+    has_md = any(
+        e["tag"] == "column_set" or any(seg in e.get("content", "") for seg in ("**", "`", "#", "- ", "* ", "> "))
+        for e in elements
+    )
+    if not show_session_actions and not has_md and all(e["tag"] == "markdown" for e in elements):
         send_text(client, chat_id, text)
+        return
+    # content 只放 card 对象本身（不含 msg_type；msg_type 在请求体独立字段）
+    if show_session_actions:
+        card = {
+            "schema": "2.0",
+            "config": {"update_multi": True, "width_mode": "fill"},
+            "header": {
+                "title": {"tag": "plain_text", "content": title},
+                "template": "blue",
+            },
+            "body": {
+                "elements": elements + build_session_action_elements(),
+            },
+        }
+    else:
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": title},
+                "template": "blue",
+            },
+            "elements": elements,
+        }
+    _send_interactive_card(client, chat_id, card, fallback_text=text)
 
 
 def _extract_doc_title(text: str, default: str = "执行报告") -> str:
@@ -525,59 +652,99 @@ def create_feishu_doc(client: lark.Client, title: str, text: str, open_id: str =
     return doc_id, doc_url
 
 
-def send_doc_card(client: lark.Client, chat_id: str, doc_url: str, title: str, summary: str) -> None:
+def send_doc_card(
+    client: lark.Client,
+    chat_id: str,
+    doc_url: str,
+    title: str,
+    summary: str,
+    *,
+    show_session_actions: bool = False,
+) -> None:
     """发送包含飞书云文档跳转按钮的卡片。"""
     safe_summary = _sanitize_card_markdown(summary)
-    card = {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "title": {"tag": "plain_text", "content": f"{title}（已生成飞书云文档）"},
-            "template": "blue",
-        },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": f"✨ 本次任务内容较长，已为您自动转成飞书云文档，完整排版、目录及代码可直接在线查看。\n\n**核心摘要：**\n{safe_summary}\n\n...",
+    summary_md = (
+        "✨ 本次任务内容较长，已为您自动转成飞书云文档，完整排版、目录及代码可直接在线查看。\n\n"
+        f"**核心摘要：**\n{safe_summary}\n\n..."
+    )
+    if show_session_actions:
+        doc_btn_col = {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+                {
+                    "tag": "button",
+                    "type": "primary_filled",
+                    "size": "small",
+                    "text": {"tag": "plain_text", "content": "📖 打开飞书文档查看全文"},
+                    "behaviors": [{"type": "open_url", "default_url": doc_url}],
+                }
+            ],
+        }
+        card = {
+            "schema": "2.0",
+            "config": {"update_multi": True, "width_mode": "fill"},
+            "header": {
+                "title": {"tag": "plain_text", "content": f"{title}（已生成飞书云文档）"},
+                "template": "blue",
             },
-            {"tag": "hr"},
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "📖 打开飞书文档查看全文"},
-                        "type": "primary",
-                        "url": doc_url,
-                    }
+            "body": {
+                "elements": [
+                    {"tag": "markdown", "content": summary_md},
+                    *build_session_action_elements(extra_columns=[doc_btn_col]),
                 ],
             },
-        ],
-    }
-    content = json.dumps(card, ensure_ascii=False)
-    request = (
-        lark.im.v1.CreateMessageRequest.builder()
-        .receive_id_type("chat_id")
-        .request_body(
-            lark.im.v1.CreateMessageRequestBody.builder()
-            .receive_id(chat_id)
-            .msg_type("interactive")
-            .content(content)
-            .build()
-        )
-        .build()
-    )
-    resp = client.im.v1.message.create(request)
-    if not resp.success():
-        LOGGER.error("发送云文档卡片失败: code=%s msg=%s", resp.code, resp.msg)
+        }
+    else:
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": f"{title}（已生成飞书云文档）"},
+                "template": "blue",
+            },
+            "elements": [
+                {"tag": "markdown", "content": summary_md},
+                {"tag": "hr"},
+                {
+                    "tag": "action",
+                    "actions": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "📖 打开飞书文档查看全文"},
+                            "type": "primary",
+                            "url": doc_url,
+                        }
+                    ],
+                },
+            ],
+        }
+    _send_interactive_card(client, chat_id, card)
 
 
-def send_chunked_cards(client: lark.Client, chat_id: str, text: str, title: str = "🤖 执行结果", chunk_size: int = 1500) -> None:
+def send_chunked_cards(
+    client: lark.Client,
+    chat_id: str,
+    text: str,
+    title: str = "🤖 执行结果",
+    chunk_size: int = 1500,
+    *,
+    show_session_actions: bool = False,
+) -> None:
     """分段卡片发送：当无法生成云文档时降级使用，避免消息被飞书截断。"""
     chunks = _split_text_chunks(text, max_chars=chunk_size)
     total = len(chunks)
     for idx, chunk in enumerate(chunks, 1):
         sub_title = f"{title} ({idx}/{total})" if total > 1 else title
-        send_card(client, chat_id, chunk, title=sub_title, config={"auto_create_doc": False})
+        send_card(
+            client,
+            chat_id,
+            chunk,
+            title=sub_title,
+            config={
+                "auto_create_doc": False,
+                "card_session_actions": bool(show_session_actions and idx == total),
+            },
+        )
 
 
 send_response = send_card

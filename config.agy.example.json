@@ -19,5 +19,6 @@
   "media_max_inbox_mb": 100,
   "media_max_download_mb": 30,
   "media_max_send_per_reply": 5,
+  "card_session_actions": true,
   "log_file": "bridge.agy.log"
 }

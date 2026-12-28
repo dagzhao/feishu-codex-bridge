@@ -14,6 +14,10 @@ from typing import Callable, Optional
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
+from lark_oapi.event.callback.model.p2_card_action_trigger import (
+    P2CardActionTrigger,
+    P2CardActionTriggerResponse,
+)
 from lark_oapi.ws import Client as WSClient
 
 from .backend import BACKENDS, Backend, get_backend, run_task
@@ -22,7 +26,9 @@ from .feishu import (
     build_lark_client,
     extract_text,
     is_allowed,
+    is_allowed_ids,
     open_id_of,
+    send_action_card,
     send_card,
     send_text,
 )
@@ -748,6 +754,125 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
             )
 
 
+def _toast_response(toast_type: str, content: str) -> P2CardActionTriggerResponse:
+    """构造飞书卡片回调 toast 响应。"""
+    return P2CardActionTriggerResponse(
+        {"toast": {"type": toast_type, "content": content}}
+    )
+
+
+def handle_card_action(
+    event: P2CardActionTrigger, config: dict, client: lark.Client
+) -> P2CardActionTriggerResponse:
+    """处理消息卡片底部按钮回传事件（card.action.trigger）。
+
+    同步完成毫秒级会话状态更新并立即返回 toast，避免触发飞书 3 秒回调超时；
+    附件清理与状态回执卡片放入后台线程异步发送。
+    """
+    ev = getattr(event, "event", None)
+    operator = getattr(ev, "operator", None)
+    context = getattr(ev, "context", None)
+    action = getattr(ev, "action", None)
+
+    open_id = str(getattr(operator, "open_id", "") or "")
+    chat_id = str(getattr(context, "open_chat_id", "") or "")
+    if not is_allowed_ids(open_id, chat_id, config):
+        return _toast_response("error", "你没有权限操作此机器人")
+    if chat_id:
+        _remember_chat(chat_id)
+
+    action_value = getattr(action, "value", None)
+    cmd = ""
+    if isinstance(action_value, dict):
+        cmd = str(action_value.get("cmd") or "").strip().lower()
+
+    backend = get_backend(config)
+    workdir = config.get("workdir", "")
+    idle_min = float(config.get("session_idle_timeout_min", 0) or 0)
+    idle_sec = idle_min * 60 if idle_min > 0 else None
+
+    if cmd in _CLEAR_CMDS:
+        _reset_shared_session(backend)
+        LOGGER.info("卡片按钮命令: open_id=%s cmd=%s", open_id, cmd)
+
+        def _after_new() -> None:
+            if workdir:
+                try:
+                    clear_inbox(workdir)
+                except Exception:
+                    LOGGER.exception("清理附件缓存失败")
+            if chat_id:
+                try:
+                    send_action_card(
+                        client,
+                        chat_id,
+                        "🆕 已开启新会话：下次对话将使用全新上下文。",
+                        include_new=False,
+                        include_before=True,
+                    )
+                except Exception:
+                    LOGGER.exception("发送新会话确认卡片失败")
+
+        threading.Thread(target=_after_new, daemon=True).start()
+        return _toast_response("success", "已开启新会话")
+
+    if cmd in _BEFORE_CMDS:
+        restored = _restore_previous_session(backend, idle_timeout_sec=idle_sec)
+        if restored is None:
+            LOGGER.info("卡片按钮命令: open_id=%s cmd=%s 无可恢复会话", open_id, cmd)
+            return _toast_response("warning", "当前没有可切换的上一个会话记录")
+
+        LOGGER.info(
+            "卡片按钮命令: open_id=%s cmd=%s target=%s mode=%s",
+            open_id,
+            cmd,
+            restored["id"],
+            restored.get("mode"),
+        )
+        reply_text = _format_before_reply(restored)
+
+        def _after_before() -> None:
+            if chat_id:
+                try:
+                    send_action_card(
+                        client,
+                        chat_id,
+                        reply_text,
+                        include_new=True,
+                        include_before=True,
+                    )
+                except Exception:
+                    LOGGER.exception("发送会话切换确认卡片失败")
+
+        threading.Thread(target=_after_before, daemon=True).start()
+        toast_msg = (
+            "已重新激活上一个会话"
+            if restored.get("mode") == "reactivated"
+            else "已切回上一个会话"
+        )
+        return _toast_response("success", toast_msg)
+
+    LOGGER.warning("收到未知卡片按钮指令: open_id=%s value=%r", open_id, action_value)
+    return _toast_response("warning", "不支持的操作")
+
+
+def make_card_action_handler(config: dict, client: lark.Client):
+    """构造飞书 card.action.trigger 回调分发函数（含幂等去重与异常兜底）。"""
+    def on_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerResponse:
+        header = getattr(event, "header", None)
+        event_id = str(getattr(header, "event_id", "") or "")
+        if event_id and _mark_processed(f"card:{event_id}"):
+            LOGGER.info("跳过重复卡片回调: event_id=%s", event_id)
+            return _toast_response("info", "操作已处理")
+        try:
+            return handle_card_action(event, config, client)
+        except Exception:
+            LOGGER.exception("处理卡片按钮回调失败")
+            return _toast_response("error", "操作失败，请稍后重试")
+
+    return on_card_action
+
+
 def make_handler(config: dict, client: lark.Client):
     def on_event(event: P2ImMessageReceiveV1):
         message_id = event.event.message.message_id
@@ -851,6 +976,7 @@ def main(cli_args: Optional[list[str]] = None) -> None:
     handler = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(make_handler(config, client))
+        .register_p2_card_action_trigger(make_card_action_handler(config, client))
         .build()
     )
     ws_client = WSClient(
@@ -861,8 +987,17 @@ def main(cli_args: Optional[list[str]] = None) -> None:
     ws_client.on_reconnecting = _on_reconnecting
     ws_client.on_reconnected = _on_reconnected
     if _load_last_chat_id():
-        threading.Thread(
-            target=lambda: _send_notice(client, "✅ 桥接服务已启动，正在连接飞书…"),
-            daemon=True,
-        ).start()
+        def _send_startup_notice() -> None:
+            chat_id = _last_chat_id or _load_last_chat_id()
+            if not chat_id:
+                return
+            try:
+                if config.get("card_session_actions"):
+                    send_action_card(client, chat_id, "✅ 桥接服务已启动，正在连接飞书…")
+                else:
+                    send_text(client, chat_id, "✅ 桥接服务已启动，正在连接飞书…")
+            except Exception:
+                LOGGER.exception("发送启动通知失败")
+
+        threading.Thread(target=_send_startup_notice, daemon=True).start()
     ws_client.start()
