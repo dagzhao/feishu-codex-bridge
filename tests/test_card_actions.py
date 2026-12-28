@@ -130,8 +130,17 @@ def test_send_doc_card_includes_session_buttons_in_schema_2():
     btn_row = payload["body"]["elements"][-1]
     assert btn_row["tag"] == "column_set"
     buttons = [c["elements"][0] for c in btn_row["columns"]]
+    encoded = "https%3A%2F%2Ffeishu.cn%2Fdocx%2Fdoc_1"
+    expected_pc = f"https://applink.feishu.cn/client/web_url/open?mode=appCenter&url={encoded}"
+    expected_mobile = f"https://applink.feishu.cn/client/docs/open?url={encoded}"
     assert buttons[0]["behaviors"] == [
-        {"type": "open_url", "default_url": "https://feishu.cn/docx/doc_1"}
+        {
+            "type": "open_url",
+            "default_url": expected_pc,
+            "pc_url": expected_pc,
+            "android_url": expected_mobile,
+            "ios_url": expected_mobile,
+        }
     ]
     assert buttons[1]["behaviors"] == [{"type": "callback", "value": {"cmd": "/new"}}]
     assert buttons[2]["behaviors"] == [{"type": "callback", "value": {"cmd": "/before"}}]

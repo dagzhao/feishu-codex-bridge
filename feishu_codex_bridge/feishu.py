@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import time
+from urllib.parse import quote
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
@@ -652,6 +653,26 @@ def create_feishu_doc(client: lark.Client, title: str, text: str, open_id: str =
     return doc_id, doc_url
 
 
+def _build_doc_open_url_behavior(doc_url: str) -> dict:
+    """构造云文档按钮的 Card JSON 2.0 分端 open_url 行为（在飞书客户端内打开）。
+
+    - PC 端：走 client/web_url/open?mode=appCenter&url=... 在飞书端内标签页打开，
+      避免跳外部浏览器要求登录。
+    - 手机端（Android / iOS）：走 client/docs/open?url=... 唤起飞书原生云文档。
+    - default_url：兜底同样使用端内 web_url/open，避免回退为外部浏览器跳转。
+    """
+    encoded = quote(doc_url, safe="")
+    pc_url = f"https://applink.feishu.cn/client/web_url/open?mode=appCenter&url={encoded}"
+    mobile_url = f"https://applink.feishu.cn/client/docs/open?url={encoded}"
+    return {
+        "type": "open_url",
+        "default_url": pc_url,
+        "pc_url": pc_url,
+        "android_url": mobile_url,
+        "ios_url": mobile_url,
+    }
+
+
 def send_doc_card(
     client: lark.Client,
     chat_id: str,
@@ -661,63 +682,43 @@ def send_doc_card(
     *,
     show_session_actions: bool = False,
 ) -> None:
-    """发送包含飞书云文档跳转按钮的卡片。"""
+    """发送包含飞书云文档跳转按钮的卡片（Card JSON 2.0，分端在客户端内打开）。"""
     safe_summary = _sanitize_card_markdown(summary)
     summary_md = (
         "✨ 本次任务内容较长，已为您自动转成飞书云文档，完整排版、目录及代码可直接在线查看。\n\n"
         f"**核心摘要：**\n{safe_summary}\n\n..."
     )
-    if show_session_actions:
-        doc_btn_col = {
-            "tag": "column",
-            "width": "auto",
-            "elements": [
-                {
-                    "tag": "button",
-                    "type": "primary_filled",
-                    "size": "small",
-                    "text": {"tag": "plain_text", "content": "📖 打开飞书文档查看全文"},
-                    "behaviors": [{"type": "open_url", "default_url": doc_url}],
-                }
-            ],
-        }
-        card = {
-            "schema": "2.0",
-            "config": {"update_multi": True, "width_mode": "fill"},
-            "header": {
-                "title": {"tag": "plain_text", "content": f"{title}（已生成飞书云文档）"},
-                "template": "blue",
-            },
-            "body": {
-                "elements": [
-                    {"tag": "markdown", "content": summary_md},
-                    *build_session_action_elements(extra_columns=[doc_btn_col]),
-                ],
-            },
-        }
-    else:
-        card = {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "title": {"tag": "plain_text", "content": f"{title}（已生成飞书云文档）"},
-                "template": "blue",
-            },
+    doc_btn_col = {
+        "tag": "column",
+        "width": "auto",
+        "elements": [
+            {
+                "tag": "button",
+                "type": "primary_filled",
+                "size": "small",
+                "text": {"tag": "plain_text", "content": "📖 打开飞书文档查看全文"},
+                "behaviors": [_build_doc_open_url_behavior(doc_url)],
+            }
+        ],
+    }
+    card = {
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "fill"},
+        "header": {
+            "title": {"tag": "plain_text", "content": f"{title}（已生成飞书云文档）"},
+            "template": "blue",
+        },
+        "body": {
             "elements": [
                 {"tag": "markdown", "content": summary_md},
-                {"tag": "hr"},
-                {
-                    "tag": "action",
-                    "actions": [
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": "📖 打开飞书文档查看全文"},
-                            "type": "primary",
-                            "url": doc_url,
-                        }
-                    ],
-                },
+                *build_session_action_elements(
+                    include_new=show_session_actions,
+                    include_before=show_session_actions,
+                    extra_columns=[doc_btn_col],
+                ),
             ],
-        }
+        },
+    }
     _send_interactive_card(client, chat_id, card)
 
 

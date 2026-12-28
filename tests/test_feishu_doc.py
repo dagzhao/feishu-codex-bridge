@@ -224,3 +224,50 @@ def test_send_card_falls_back_to_text_when_card_api_fails(monkeypatch):
 
     send_card(mock_client, "oc_1", "**加粗内容**", config={"auto_create_doc": False})
     assert sent_text == ["**加粗内容**"]
+
+
+def test_send_doc_card_uses_in_client_applink_behaviors_without_session_actions():
+    """不开启会话按钮时也使用 Card JSON 2.0 behaviors 分端 applink，不再使用旧 url 字段。"""
+    import json
+    from feishu_codex_bridge.feishu import send_doc_card
+
+    sent_requests = []
+
+    def fake_send_msg(req):
+        sent_requests.append(req)
+        resp = MagicMock()
+        resp.success.return_value = True
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.im.v1.message.create.side_effect = fake_send_msg
+
+    send_doc_card(
+        mock_client,
+        "oc_1",
+        "https://feishu.cn/docx/doc_xyz",
+        "🤖 执行结果",
+        "摘要",
+        show_session_actions=False,
+    )
+
+    assert len(sent_requests) == 1
+    payload = json.loads(sent_requests[0].request_body.content)
+    assert payload["schema"] == "2.0"
+    btn_row = payload["body"]["elements"][-1]
+    assert btn_row["tag"] == "column_set"
+    assert len(btn_row["columns"]) == 1
+    btn = btn_row["columns"][0]["elements"][0]
+    assert "url" not in btn
+    encoded = "https%3A%2F%2Ffeishu.cn%2Fdocx%2Fdoc_xyz"
+    expected_pc = f"https://applink.feishu.cn/client/web_url/open?mode=appCenter&url={encoded}"
+    expected_mobile = f"https://applink.feishu.cn/client/docs/open?url={encoded}"
+    assert btn["behaviors"] == [
+        {
+            "type": "open_url",
+            "default_url": expected_pc,
+            "pc_url": expected_pc,
+            "android_url": expected_mobile,
+            "ios_url": expected_mobile,
+        }
+    ]
