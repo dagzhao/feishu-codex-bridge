@@ -43,7 +43,7 @@ _NETLOG_RE = re.compile(
     re.IGNORECASE,
 )
 _WIFI_RE = re.compile(
-    r"^(?:/wifi|查无线|无线巡检|wifi巡检)(?:\s+([A-Za-z0-9_-]{1,24}))?$",
+    r"^(?:/wifi|查无线|无线巡检|无线网络|wifi巡检)(?:\s+([A-Za-z0-9_-]{1,24}))?$",
     re.IGNORECASE,
 )
 _TARGET_PAT = (

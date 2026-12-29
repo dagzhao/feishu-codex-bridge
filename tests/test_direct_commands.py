@@ -21,6 +21,8 @@ def test_is_direct_command_strict_matching():
         "PoE功耗",
         "查无线",
         "查无线 1F",
+        "无线网络",
+        "无线网络 1F",
         "信道扫描",
         "在线设备",
         "查设备 10.33.10.60",
