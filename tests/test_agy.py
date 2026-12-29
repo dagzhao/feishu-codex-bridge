@@ -357,23 +357,28 @@ def test_cooldown_skips_primary_on_next_call_and_recovers_after_usage(mock_run):
 
 
 def test_direct_usage_command_in_bridge(monkeypatch):
-    """飞书发「配额」在 agy 后端直通查询，不进入大模型。"""
+    """飞书发「配额」在 agy 与 dsh 后端均直通查询，不进入大模型。"""
     from feishu_codex_bridge import bridge as bridge_mod
 
-    called = {}
+    calls = []
 
     def fake_usage(agy_bin, *, primary_model=None, timeout=25.0):
-        called["bin"] = agy_bin
-        called["model"] = primary_model
+        calls.append({"bin": agy_bin, "model": primary_model})
         return "**Antigravity 剩余配额**\nOK"
 
     monkeypatch.setattr(bridge_mod, "query_usage_direct", fake_usage)
-    reply = bridge_mod.handle_commands(
+    monkeypatch.setattr(bridge_mod, "resolve_agy_bin", lambda cfg_bin=None: cfg_bin or "/fallback/agy")
+
+    reply_agy = bridge_mod.handle_commands(
         "配额",
         BACKENDS["agy"],
         config={"agy_bin": "/opt/agy", "agy_model": "claude-sonnet-5-5-high"},
     )
-    assert reply and "Antigravity 剩余配额" in reply
-    assert called == {"bin": "/opt/agy", "model": "claude-sonnet-5-5-high"}
-    # 非 agy 后端不拦截「配额」
-    assert bridge_mod.handle_commands("配额", BACKENDS["dsh"], config={}) is None
+    assert reply_agy and "Antigravity 剩余配额" in reply_agy
+
+    reply_dsh = bridge_mod.handle_commands("配额", BACKENDS["dsh"], config={})
+    assert reply_dsh and "Antigravity 剩余配额" in reply_dsh
+    assert calls == [
+        {"bin": "/opt/agy", "model": "claude-sonnet-5-5-high"},
+        {"bin": "/fallback/agy", "model": None},
+    ]

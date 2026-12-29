@@ -23,7 +23,7 @@ from lark_oapi.ws import Client as WSClient
 
 from .agy import query_usage_direct, select_active_model
 from .backend import BACKENDS, Backend, get_backend, run_task
-from .config import load_config, setup_logging
+from .config import load_config, resolve_agy_bin, setup_logging
 from .feishu import (
     DEFAULT_DOC_BUTTON_THRESHOLD,
     DEFAULT_DOC_THRESHOLD,
@@ -1205,8 +1205,8 @@ def handle_commands(
     - `/before` / 「上一个会话」：在当前会话与前 5 个历史会话之间按时间顺序循环切换。
     - `/stop` / 「停止任务」：免锁中止当前运行中的任务。
     - `/status` / 「任务状态」：免锁查看当前任务进度与排队情况。
-    - `配额` / `/usage` / `/quota`（仅 agy 后端）：直调 `agy usage --json` 返回剩余配额，
-      不进模型、零 token，并顺带校准主模型冷却表。
+    - `配额` / `/usage` / `/quota`（全后端通用）：直调 `agy usage --json` 返回 Antigravity 剩余配额，
+      不进模型、零 token；在 `agy` 后端下顺带校准主模型冷却表。
     """
     prompt = prompt.strip()
     low = prompt.lower()
@@ -1215,10 +1215,11 @@ def handle_commands(
         return f"⏹ {msg}" if ok else f"ℹ️ {msg}。"
     if low in _STATUS_CMDS:
         return _format_status_reply()
-    if low in _USAGE_CMDS and backend.name == "agy":
+    if low in _USAGE_CMDS:
         cfg = config or {}
-        agy_bin = str(cfg.get(backend.bin_key) or backend.name)
-        return query_usage_direct(agy_bin, primary_model=cfg.get("agy_model"))
+        agy_bin = resolve_agy_bin(cfg.get("agy_bin")) or "agy"
+        primary_model = cfg.get("agy_model") if backend.name == "agy" else None
+        return query_usage_direct(agy_bin, primary_model=primary_model)
     if low in _CLEAR_CMDS:
         _reset_shared_session(backend)
         if workdir:
