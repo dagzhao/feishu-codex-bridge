@@ -1,5 +1,28 @@
 # 更新记录（Changelog）
 
+## 2026-12-29 — 免模型直通命令体系、主模型冷却记忆、模型简称副标题与运维加固
+
+### 新增与改动
+- **免模型直通命令体系**（`feishu_codex_bridge/direct_commands.py`、`bridge.py`）：
+  - 新增统一免模型直通模块（DSH / AGY / Claude 全后端通用，零 token、不带历史包袱、免锁执行、自动挂 `Typing` 表情反馈），覆盖全部高频确定性 Skill 命令：
+    - `配额` / `/usage` / `/quota`（直调 `agy usage --json`，耗时 ~5s，顺带校准主模型冷却状态）
+    - `分析日志` / `分析网络` / `网络分析` / `分析网络日志` / `/netlog`（可选 `YYYY-MM-DD`，遵守 `error.log` 为空只报占比口径）
+    - `网络巡检` / `/inspect`（全网 5 设备 + AP 2.4G/5G 频段双表，实测 ~2.9s）
+    - `查温度` / `/temp`、`查功耗` / `PoE功耗` / `/power`、`查无线` / `无线网络` / `/wifi [AP]`、`信道扫描` / `/scan2g`、`在线设备` / `/clients`、`查设备 <IP|MAC>` / `/device`
+    - `生成YYYYMM发票` / `/invoice YYYYMM`（仅严格 6 位年月直通）
+    - `重启agt` / `重启agy` / `重启dsh`（跨桥同步 `launchctl kickstart -k`，重启自身时脱离进程组延迟 1.2s 执行确保先回发确认卡片）
+    - `快捷命令` / `直通命令` / `/help`（即时列出全部直通口令）
+  - 优先使用含 `paramiko`/`lxml`/`PIL` 的系统 Python（`/opt/homebrew/bin/python3`）并强制 `PYTHONUTF8=1`；Antigravity 桌面端通过 `~/.gemini/config/hooks.json` + `~/.gemini/config/hooks/direct_dispatch.py`（`PreInvocation` Hook）直接复用 `direct_commands.py`，实现桌面端同等 0-token 直通。
+- **Antigravity 主备模型自动降级与冷却记忆**（`feishu_codex_bridge/agy.py`、`backend.py`、`feishu.py`、`streaming.py`）：
+  - 支持 `agy_fallback_model`（如主模型 `claude-sonnet-5-5-high` 遇到 quota/限流错误时自动切换 `gemini-4-neon-high` 重试一次），收紧 quota 错误正则防误触。
+  - 纯内存维护主模型冷却表：精确解析 `Resets in` 倒计时（+30s 缓冲），5 小时限额精准等到重置时刻零撞墙；周限额冷却单次封顶 24h（每天最多试探 1 次，防提前恢复后卡死备用模型）；无时长限流默认短冷却 10 分钟；查 `配额` 时自动同步/解锁冷却。
+  - 卡片顶栏副标题展示当前实际使用的模型简称（`short_model_name`，如 `Sonnet 5.5` / `Neon 4`），零额外 I/O。
+- **运维与细节修复**（`config.py`、`claude.py`、`bridge.py`）：
+  - 日志改用 `RotatingFileHandler`（默认 `log_max_mb=5`、`log_backups=4`，总计约 25 MB 循环覆盖），且仅在交互式 TTY 输出 stdout，消除 launchd 重复双写日志。
+  - 移除停止/超时卡片下重复的「接着继续完成」悬浮气泡（卡片底部已有「🔄 接着继续」按钮）。
+  - 修复 `claude.py` 单次超时下限 `max(5.0, ...)` 将小超时（如 `timeout=1`）强拉到 5s 的问题，全套测试提速并消除超时竞态。
+- **测试**：新增 `tests/test_direct_commands.py` 及冷却/日志/副标题/气泡用例，全套 **194 项测试通过**。
+
 ## 2026-12-29 — 飞书输出全面升级：Card JSON 2.0、CardKit 流式打字机、双端兼容与长任务全生命周期保障
 
 ### 新增与改动

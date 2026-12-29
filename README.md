@@ -19,6 +19,8 @@
 - **飞书云文档交付**：回复超过 `doc_threshold`（默认 `1500` 字）自动生成飞书云文档并发送摘要卡片（优先官方 `docx` Markdown 转换 API，自动降级本地富文本解析），`1200~1500` 字附底部「📄 转存云文档」按需按钮。
 - **图片与文件双向收发**：支持入站图片、文件（PDF / Office / ZIP 等）与图文混发（`post` 图片及 `files` 附件），自动下载至 `<workdir>/.feishu_inbox/`；出站自动回传回复中引用的本机图片与交付文件，并按 TTL 与容量上限自动清理临时目录（绝不删除用户正式文件）。
 - **固定会话续聊与历史切换**：按后端分区维护持久化会话（真·多轮上下文），保留前 5 个历史会话，支持卡片底部「新建对话」+「历史会话」下拉框直达切换与 `/new`、`/before` 命令。
+- **免模型直通命令（0 token / 不带历史）**：常用只读巡检、日志分析、配额查询、设备查询、月度开票与桥接重启命令在桥接层直接调本地脚本并返回手机端紧凑卡片（DSH / AGY 双机器人通用，不进大模型、不抢长任务锁）；Antigravity 桌面 App / CLI 可通过 `~/.gemini/config/hooks.json` 的 `PreInvocation` Hook 复用同一模块实现 0-token 直通。
+- **模型自动降级与冷却记忆**：`agy` 后端主模型（如 Claude）遇到额度/限流错误时自动切换 `agy_fallback_model`（如 Gemini）重试，并在内存中精确记住 `Resets in` 重置时间（周限额冷却上限 24h，每天最多试探 1 次；发 `配额` 即时校准解锁）；卡片顶栏副标题展示当前实际使用的模型简称（如 `Sonnet 5.5` / `Neon 4`）。
 
 ---
 
@@ -119,6 +121,20 @@ launchctl kickstart -k gui/501/com.antigravity.feishu-bridge
 ## 四、常用命令与交互
 
 - **自然对话**：直接发送文字、图片、文件或图文混发消息即可开始执行。
+- **免模型直通命令（全后端通用，零 token、不带历史）**：
+  - `快捷命令` / `直通命令` / `/help`：列出全部直通命令
+  - `配额` / `查配额` / `额度` / `/usage` / `/quota`：直查 Antigravity 剩余配额，并顺带校准 `agy` 主模型冷却表
+  - `分析日志` / `分析网络` / `网络分析` / `分析网络日志` / `/netlog`（可附 `YYYY-MM-DD`）：OpenWrt v4ld 当天出口流量占比与异常
+  - `网络巡检` / `/inspect`：全网 5 设备状态 + 各 AP 2.4G/5G 客户端汇总
+  - `查温度` / `网络温度` / `设备温度` / `/temp`：OpenWrt / 3560CG 机柜温度
+  - `查功耗` / `PoE功耗` / `网络功耗` / `/power`：6 台 AP PoE 实测/峰值/额度功耗
+  - `查无线` / `无线巡检` / `无线网络` / `/wifi`（可附 AP 短名如 `1F`）：AP 射频与客户端信号
+  - `信道扫描` / `扫信道` / `2.4G扫描` / `/scan2g`：2.4G 信道忙闲/干扰/噪声
+  - `在线设备` / `在线客户端` / `/clients`：控制器在线客户端清单
+  - `查设备 <IP或MAC>` / `查一下 <IP或MAC>` / `/device <IP或MAC>`：查设备归属 AP / SSID / 信号
+  - `生成YYYYMM发票` / `开YYYYMM发票` / `/invoice YYYYMM`（严格 6 位年月）：一键生成商业发票 DOCX + PDF
+  - `重启agt` / `重启agy` / `/restart-agy`、`重启dsh` / `/restart-dsh`：跨桥同步重启、自身延迟 1.2s 安全重启
+  > 仅严格匹配上述命令词与参数格式，普通自然语言对话原样交大模型处理；Antigravity 桌面端亦可通过 `~/.gemini/config/hooks.json` 的 `PreInvocation` Hook（`~/.gemini/config/hooks/direct_dispatch.py`）复用 `feishu_codex_bridge/direct_commands.py` 实现同等 0-token 直通。
 - **控制命令（免锁即时响应）**：
   - `/stop`（或「停止任务」「取消任务」）：优雅中止当前运行中的任务并保留已生成内容
   - `/status`（或「任务状态」「查看状态」）：查看当前任务耗时、步骤与排队情况
