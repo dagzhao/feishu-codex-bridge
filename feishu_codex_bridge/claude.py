@@ -467,7 +467,7 @@ def _run_attempts(
             mode,
             use_stream,
         )
-        budget = max(5.0, deadline - time.monotonic())
+        budget = max(min(float(timeout), 5.0), deadline - time.monotonic())
         if idx == 0 and not use_stream:
             _notify_progress(on_progress, "🧠 Claude 正在处理…")
 

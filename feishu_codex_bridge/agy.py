@@ -13,6 +13,7 @@ from collections import deque
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
@@ -21,6 +22,18 @@ from typing import Callable, Optional
 from .proc import terminate_process_group
 
 LOGGER = logging.getLogger("feishu_codex_bridge.agy")
+
+_QUOTA_ERROR_RE = re.compile(
+    r"(quota|rate[\s_-]*limit|too many requests|resource[\s_-]*exhausted|"
+    r"usage limit|limit reached|out of (?:credits|quota)|insufficient.*(?:quota|credit)|"
+    r"no capacity|capacity (?:exhausted|limit)|\b429\b|额度|配额|限额)",
+    re.IGNORECASE,
+)
+
+
+def _is_quota_error(text: str) -> bool:
+    """判断错误文本是否属于额度耗尽 / 限流 / 容量不足，可切换模型额度组重试。"""
+    return bool(text and _QUOTA_ERROR_RE.search(text))
 
 _PARAM_PREVIEW_KEYS = (
     "CommandLine",
@@ -363,6 +376,7 @@ def run_agy(
     session_id: Optional[str] = None,
     permission_mode: Optional[str] = "bypassPermissions",
     model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
     effort: Optional[str] = None,
     extra_env: Optional[dict] = None,
     on_session_id: Optional[Callable[[str], None]] = None,
@@ -370,50 +384,19 @@ def run_agy(
     cancel_event: Optional[threading.Event] = None,
     **kwargs,
 ) -> str:
-    """运行 agy headless 并返回最终答复文本（传入 on_event / cancel_event 时启用 stream-json 实时模式）。"""
+    """运行 agy headless 并返回最终答复文本。
+
+    传入 `fallback_model` 时，若主模型实际执行返回 quota/限流错误，自动切换备用模型重试一次。
+    """
     use_stream = on_event is not None or cancel_event is not None
-    cmd = _build_cmd(
-        agy_bin,
-        prompt,
-        session_id=session_id,
-        permission_mode=permission_mode,
-        model=model,
-        effort=effort,
-        output_format="stream-json" if use_stream else "json",
-    )
-    LOGGER.info(
-        "调用 Antigravity: %s (session=%s, model=%s, effort=%s, stream=%s)",
-        prompt[:200],
-        session_id or "(新建)",
-        model or "(默认)",
-        effort or "(默认)",
-        use_stream,
-    )
+    attempt_models: list[Optional[str]] = [model]
+    if fallback_model and fallback_model != model:
+        attempt_models.append(fallback_model)
+    active_session_id = session_id
 
     env = dict(os.environ)
     if isinstance(extra_env, dict) and extra_env:
         env.update(extra_env)
-
-    if not use_stream:
-        ret, out, err, timed_out = _run_once(cmd, workdir, env, float(timeout))
-        if timed_out:
-            LOGGER.warning("Antigravity 任务超时（%s 秒）", timeout)
-            return f"⏱️ Antigravity 执行超时（超过 {timeout} 秒），已终止任务。"
-        data = _parse_result(out)
-        if data is None:
-            if ret != 0:
-                err_msg = (err or out).strip()
-                LOGGER.error("Antigravity 进程异常退出: ret=%s err=%s", ret, err_msg)
-                return f"❌ Antigravity 执行出错（退出码 {ret}）：\n{err_msg[:1000]}"
-            text = (out or "").strip()
-            return text or "✅ 处理完成。"
-        new_cid = data.get("conversation_id")
-        if new_cid and on_session_id:
-            try:
-                on_session_id(str(new_cid))
-            except Exception:
-                LOGGER.exception("保存 Antigravity 会话 ID 失败")
-        return _format_result(data)
 
     notified_cids: set[str] = set()
 
@@ -422,41 +405,128 @@ def run_agy(
             notified_cids.add(cid_val)
             on_session_id(cid_val)
 
-    ret, data, partial_text, err, timed_out, cancelled = _run_stream(
-        cmd,
-        workdir,
-        env,
-        float(timeout),
-        on_event=on_event,
-        on_session_id=_notify_cid_once if on_session_id else None,
-        cancel_event=cancel_event,
-    )
+    def _try_fallback(
+        attempt_idx: int,
+        active_model: Optional[str],
+        failure_text: str,
+        new_cid: object = None,
+    ) -> bool:
+        """若仍有备用模型且错误属于 quota/限流，返回 True 表示继续下一次尝试。"""
+        nonlocal active_session_id
+        if attempt_idx + 1 >= len(attempt_models):
+            return False
+        if not _is_quota_error(failure_text):
+            return False
+        LOGGER.warning(
+            "Antigravity 模型 %s 返回 quota/限流错误，自动切换备用模型 %s 重试: %s",
+            active_model or "(默认)",
+            fallback_model,
+            failure_text[:300],
+        )
+        if new_cid and not active_session_id:
+            active_session_id = str(new_cid)
+        if use_stream:
+            _emit(
+                on_event,
+                {
+                    "type": "status",
+                    "message": f"{active_model or '默认模型'} 额度不足，自动切换 {fallback_model} 重试…",
+                },
+            )
+        return True
 
-    if cancelled:
-        LOGGER.info("Antigravity 任务已由用户手动停止")
-        if partial_text:
-            return f"⏹ 任务已手动停止。\n\n**已生成的部分内容：**\n{partial_text}"
-        return "⏹ 任务已手动停止。"
+    for attempt_idx, active_model in enumerate(attempt_models):
+        if cancel_event is not None and cancel_event.is_set():
+            return "⏹ 任务已手动停止。"
+        if attempt_idx > 0 and use_stream:
+            _emit(on_event, {"type": "model", "model": active_model})
+        cmd = _build_cmd(
+            agy_bin,
+            prompt,
+            session_id=active_session_id,
+            permission_mode=permission_mode,
+            model=active_model,
+            effort=effort,
+            output_format="stream-json" if use_stream else "json",
+        )
+        LOGGER.info(
+            "调用 Antigravity: %s (session=%s, model=%s, effort=%s, stream=%s)",
+            prompt[:200],
+            active_session_id or "(新建)",
+            active_model or "(默认)",
+            effort or "(默认)",
+            use_stream,
+        )
 
-    if timed_out:
-        LOGGER.warning("Antigravity 任务超时（%s 秒）", timeout)
-        base = f"⏱️ Antigravity 执行超时（超过 {timeout} 秒），已终止任务。"
-        if partial_text:
-            return f"{base}\n\n**超时前已生成的部分内容：**\n{partial_text}"
-        return base
+        if not use_stream:
+            ret, out, err, timed_out = _run_once(cmd, workdir, env, float(timeout))
+            if timed_out:
+                LOGGER.warning("Antigravity 任务超时（%s 秒）", timeout)
+                return f"⏱️ Antigravity 执行超时（超过 {timeout} 秒），已终止任务。"
+            data = _parse_result(out)
+            if data is None:
+                if ret != 0:
+                    err_msg = (err or out).strip()
+                    if _try_fallback(attempt_idx, active_model, err_msg):
+                        continue
+                    LOGGER.error("Antigravity 进程异常退出: ret=%s err=%s", ret, err_msg)
+                    return f"❌ Antigravity 执行出错（退出码 {ret}）：\n{err_msg[:1000]}"
+                text = (out or "").strip()
+                return text or "✅ 处理完成。"
+            new_cid = data.get("conversation_id")
+            if str(data.get("status") or "") != "SUCCESS":
+                error_text = str(data.get("error") or data.get("response") or "") or err
+                if _try_fallback(attempt_idx, active_model, error_text, new_cid):
+                    continue
+            if new_cid and on_session_id:
+                try:
+                    on_session_id(str(new_cid))
+                except Exception:
+                    LOGGER.exception("保存 Antigravity 会话 ID 失败")
+            return _format_result(data)
 
-    if data is None:
-        if ret != 0:
-            err_msg = (err or partial_text).strip()
-            LOGGER.error("Antigravity 进程异常退出: ret=%s err=%s", ret, err_msg)
-            return f"❌ Antigravity 执行出错（退出码 {ret}）：\n{err_msg[:1000]}"
-        return partial_text or "✅ 处理完成。"
+        ret, data, partial_text, err, timed_out, cancelled = _run_stream(
+            cmd,
+            workdir,
+            env,
+            float(timeout),
+            on_event=on_event,
+            on_session_id=_notify_cid_once if on_session_id else None,
+            cancel_event=cancel_event,
+        )
 
-    new_cid = data.get("conversation_id")
-    if new_cid and on_session_id:
-        try:
-            _notify_cid_once(str(new_cid))
-        except Exception:
-            LOGGER.exception("保存 Antigravity 会话 ID 失败")
+        if cancelled:
+            LOGGER.info("Antigravity 任务已由用户手动停止")
+            if partial_text:
+                return f"⏹ 任务已手动停止。\n\n**已生成的部分内容：**\n{partial_text}"
+            return "⏹ 任务已手动停止。"
 
-    return _format_result(data)
+        if timed_out:
+            LOGGER.warning("Antigravity 任务超时（%s 秒）", timeout)
+            base = f"⏱️ Antigravity 执行超时（超过 {timeout} 秒），已终止任务。"
+            if partial_text:
+                return f"{base}\n\n**超时前已生成的部分内容：**\n{partial_text}"
+            return base
+
+        if data is None:
+            if ret != 0:
+                err_msg = (err or partial_text).strip()
+                if _try_fallback(attempt_idx, active_model, err_msg):
+                    continue
+                LOGGER.error("Antigravity 进程异常退出: ret=%s err=%s", ret, err_msg)
+                return f"❌ Antigravity 执行出错（退出码 {ret}）：\n{err_msg[:1000]}"
+            return partial_text or "✅ 处理完成。"
+
+        new_cid = data.get("conversation_id")
+        if str(data.get("status") or "") != "SUCCESS":
+            error_text = str(data.get("error") or data.get("response") or "") or err
+            if _try_fallback(attempt_idx, active_model, error_text, new_cid):
+                continue
+        if new_cid and on_session_id:
+            try:
+                _notify_cid_once(str(new_cid))
+            except Exception:
+                LOGGER.exception("保存 Antigravity 会话 ID 失败")
+        return _format_result(data)
+
+    return "❌ Antigravity 执行失败：未找到可用模型。"

@@ -53,3 +53,26 @@ def test_load_config_unknown_backend_falls_back(tmp_path):
 def test_load_config_normalizes_claude_env(tmp_path):
     cfg = load_config(_write_config(tmp_path, claude_env="not-a-dict"))
     assert cfg["claude_env"] == {}
+
+
+def test_setup_logging_rotates_and_skips_stdout_when_not_tty(tmp_path, monkeypatch):
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    from feishu_codex_bridge import config as cfg
+
+    monkeypatch.setattr(cfg, "BASE_DIR", tmp_path)
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers.clear()
+    try:
+        cfg.setup_logging({"log_file": "t.log", "log_max_mb": 2, "log_backups": 3})
+        rot = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
+        assert len(rot) == 1
+        assert rot[0].maxBytes == 2 * 1024 * 1024 and rot[0].backupCount == 3
+        # pytest 捕获下 stdout 非 tty：不得重复挂 StreamHandler(stdout)
+        assert not [h for h in root.handlers if type(h) is logging.StreamHandler]
+    finally:
+        for h in root.handlers[:]:
+            h.close()
+        root.handlers[:] = saved

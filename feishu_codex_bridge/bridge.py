@@ -47,6 +47,7 @@ from .feishu import (
     send_card,
     send_doc_card,
     send_text,
+    short_model_name,
     update_cardkit_card,
     update_cardkit_settings,
 )
@@ -1171,7 +1172,8 @@ def _infer_result_status(result_text: str, *, cancelled: bool = False) -> str:
 def _build_follow_up_suggestions(result_text: str, status: str) -> list[str]:
     """根据答复状态生成单聊悬浮跟随气泡（仅内容追问，不混入已常驻卡片底栏的「新会话」）。"""
     if status in ("stopped", "timeout"):
-        return ["接着继续完成"]
+        # 卡片底部已有「🔄 接着继续」按钮，不再重复推送同义气泡
+        return []
     if status == "error":
         return ["重新尝试一次"]
     if len(result_text or "") >= 600:
@@ -1349,6 +1351,7 @@ def _execute_prompt(
             chat_id, mid, cid, prompt, open_id=open_id
         ),
         theme_color=theme_color,
+        model_label=short_model_name(config.get(backend.model_key) if backend.model_key else ""),
     )
 
     with _TASK_STATE_LOCK:

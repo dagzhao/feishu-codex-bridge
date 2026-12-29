@@ -37,6 +37,7 @@ from .feishu import (
     send_card,
     send_cardkit_message,
     send_doc_card,
+    short_model_name,
     stream_cardkit_element_content,
     update_cardkit_card,
     update_cardkit_element,
@@ -52,8 +53,8 @@ STOP_CONFIRM_TIMEOUT_SEC = 10.0
 
 DEFAULT_LONG_TASK_NOTIFY_SEC = 60.0
 MAX_RECORDED_STEPS = 40
-# 进度卡最多动态插入的已完成步骤行（每行 5 个组件，25 行=125 组件，稳稳低于飞书 200 组件上限）
-MAX_DISPLAYED_STEP_ROWS = 25
+# 进度卡最多动态插入的已完成步骤行（每行含嵌套文本/图标共 8 个 tag 组件，20 行=160，留足 200 上限余量）
+MAX_DISPLAYED_STEP_ROWS = 20
 # CardKit 动态插行连续失败上限：超限后改一次性全量同步并停用插行，避免长任务期间无限重试
 MAX_INSERT_FAILURES = 3
 # 流式预览正文字数上限：超限时仅在末尾追加一次提示并冻结该元素，严格保持 Append-Only 前缀不变
@@ -294,8 +295,10 @@ class TaskStreamSession:
         existing_message_id: str | None = None,
         on_card_ready: Optional[Callable[[str | None, str | None], None]] = None,
         theme_color: str = "blue",
+        model_label: str = "",
     ) -> None:
         self.client = client
+        self.model_label = model_label
         self.chat_id = chat_id
         self.backend_label = backend_label
         self.task_id = task_id
@@ -510,7 +513,11 @@ class TaskStreamSession:
         return {
             "schema": "2.0",
             "config": config_block,
-            "header": build_card_header(f"🧠 {self.backend_label} 处理中", template=self.theme_color),
+            "header": build_card_header(
+                f"🧠 {self.backend_label} 处理中",
+                template=self.theme_color,
+                subtitle=self.model_label,
+            ),
             "body": {"vertical_spacing": "4px", "elements": elements},
         }
 
@@ -672,6 +679,11 @@ class TaskStreamSession:
                         self._dirty_active = True
                     if not self._stream_capped or prev_phase != "responding":
                         has_change = True
+            elif etype == "model":
+                # 自动降级到备用模型：仅更新内存里的简称，供最终卡片显示实际使用的模型
+                label = short_model_name(ev.get("model"))
+                if label:
+                    self.model_label = label
             elif etype == "status":
                 msg = str(ev.get("message") or "").strip()
                 if msg:
@@ -1005,6 +1017,7 @@ class TaskStreamSession:
                 reply_to_message_id=self.reply_to_message_id,
                 delivery_info=delivery_info,
                 theme_color=self.theme_color,
+                model_label=self.model_label,
             )
 
         # 短任务（≤60s）：优先在同一张进度卡原位定稿，一问一卡零刷屏！
@@ -1065,6 +1078,7 @@ class TaskStreamSession:
                 collapse_code_lines=collapse_code_lines,
                 width_mode=forced_width,
                 theme_color=self.theme_color,
+                model_label=self.model_label,
             )
             if self._mode == "cardkit":
                 final_card.setdefault("config", {})["streaming_mode"] = False
@@ -1109,4 +1123,5 @@ class TaskStreamSession:
             reply_to_message_id=self.reply_to_message_id,
             delivery_info=delivery_info,
             theme_color=self.theme_color,
+            model_label=self.model_label,
         )

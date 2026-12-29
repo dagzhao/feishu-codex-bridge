@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .backend import BACKENDS as _BACKENDS, DEFAULT_BACKEND as _DEFAULT_BACKEND
@@ -197,15 +198,34 @@ def _startup_selfcheck(cfg: dict) -> None:
             logger.error("agy_bin 不可执行（%s），agy 任务将无法运行", bin_path)
 
 
+def _positive_int(value: object, default: int) -> int:
+    try:
+        n = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return n if n > 0 else default
+
+
 def setup_logging(config: dict, instance: str = "") -> None:
+    """配置日志：单文件按大小轮转、循环覆盖最旧的备份，避免日志无限增长。
+
+    - `log_max_mb`（默认 5）：单个日志文件上限；
+    - `log_backups`（默认 4）：保留的轮转备份份数（总文件数 = 备份 + 1，默认共 5 个 ≈ 25MB 封顶）；
+    - 仅在交互终端运行时才额外输出到 stdout：launchd 已把 stdout/stderr 重定向到文件，
+      再写一份会让同样的日志重复落盘。
+    """
     default_log = f"bridge.{instance}.log" if instance else "bridge.log"
     log_file = config.get("log_file") or default_log
     log_path = BASE_DIR / log_file
+    max_bytes = _positive_int(config.get("log_max_mb"), 5) * 1024 * 1024
+    backups = _positive_int(config.get("log_backups"), 4)
+    handlers: list[logging.Handler] = [
+        RotatingFileHandler(log_path, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"),
+    ]
+    if sys.stdout is not None and sys.stdout.isatty():
+        handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.FileHandler(log_path, encoding="utf-8"),
-        ],
+        handlers=handlers,
     )

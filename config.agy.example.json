@@ -7,7 +7,8 @@
   "backend": "agy",
   "agy_bin": "",
   "agy_permission_mode": "bypassPermissions",
-  "agy_model": "",
+  "agy_model": "claude-sonnet-5-5-high",
+  "agy_fallback_model": "gemini-4-neon-high",
   "agy_effort": "high",
   "workdir": "/Users/zhaojingtao/Documents/feishu-workspace-agy",
   "session_idle_timeout_min": 0,
@@ -25,5 +26,7 @@
   "embed_images_in_card": true,
   "enable_reactions": true,
   "enable_follow_up": true,
-  "log_file": "bridge.agy.log"
+  "log_file": "bridge.agy.log",
+  "log_max_mb": 5,
+  "log_backups": 4
 }

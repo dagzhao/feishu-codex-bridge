@@ -29,5 +29,7 @@
   "embed_images_in_card": true,
   "enable_reactions": true,
   "enable_follow_up": true,
-  "log_file": "bridge.log"
+  "log_file": "bridge.log",
+  "log_max_mb": 5,
+  "log_backups": 4
 }

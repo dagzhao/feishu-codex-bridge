@@ -55,6 +55,7 @@ class Backend:
     env_key: Optional[str] = None  # config 里额外注入子进程环境变量的键（可空）
     backup_env_key: Optional[str] = None  # config 里备用环境变量的键（主 key 失败时叠加重试）
     model_key: Optional[str] = None  # config 里模型名的键（可空；留空 = 用后端默认模型）
+    fallback_model_key: Optional[str] = None  # config 里备用模型键（主模型 quota 耗尽时切换重试）
     effort_key: Optional[str] = None  # config 里推理深度/思考深度的键（可空）
     supports_session_callback: bool = False  # 是否支持异步/执行后回传 session_id
     theme_color: str = "blue"  # 飞书卡片默认主题色（可被 config.card_theme_color 覆盖）
@@ -99,6 +100,7 @@ BACKENDS: dict[str, Backend] = {
         run=run_agy,
         env_key="agy_env",
         model_key="agy_model",
+        fallback_model_key="agy_fallback_model",
         effort_key="agy_effort",
         supports_session_callback=True,
         theme_color="turquoise",
@@ -145,6 +147,10 @@ def run_task(
         model = config.get(backend.model_key)
         if model:
             kwargs["model"] = model
+    if backend.fallback_model_key:
+        fallback_model = config.get(backend.fallback_model_key)
+        if fallback_model:
+            kwargs["fallback_model"] = fallback_model
     if backend.effort_key:
         effort = config.get(backend.effort_key)
         if effort:

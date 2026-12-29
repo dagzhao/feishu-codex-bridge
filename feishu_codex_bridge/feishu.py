@@ -936,6 +936,34 @@ def _infer_card_template(text: str, status: str = "", default_template: str = "b
     return default_template or "blue"
 
 
+_MODEL_VENDORS = {"claude", "gemini", "gpt", "deepseek", "anthropic", "openai"}
+_MODEL_EFFORT_TOKENS = {"low", "medium", "high", "xhigh", "max", "thinking", "preview", "latest"}
+
+
+def short_model_name(model: object) -> str:
+    """模型 id → 卡片副标题简称（纯字符串处理，无 I/O）。
+
+    claude-sonnet-5-5-high → "Sonnet 5.5"；gemini-4-neon-high → "Neon 4"；
+    去掉厂商前缀与推理档位后缀，连续数字段合并成版本号；无法解析时返回原 id 截断。
+    """
+    raw = str(model or "").strip()
+    if not raw:
+        return ""
+    words: list[str] = []
+    nums: list[str] = []
+    for tok in re.split(r"[-_\s/:]+", raw.lower()):
+        if not tok or tok in _MODEL_VENDORS or tok in _MODEL_EFFORT_TOKENS:
+            continue
+        if tok.isdigit():
+            nums.append(tok)
+        else:
+            words.append(tok.capitalize())
+    name = " ".join(words)
+    if nums:
+        name = f"{name} {'.'.join(nums)}".strip()
+    return (name or raw)[:20]
+
+
 def build_card_header(
     title: str,
     *,
@@ -1162,15 +1190,14 @@ def _card_json_size(card: dict) -> int:
 
 
 def _count_card_elements(node: object) -> int:
-    """递归统计卡片所有嵌套组件（含 column_set/column/collapsible_panel 内部元素）。"""
+    """递归统计卡片所有嵌套组件及内部 text/icon 等 tag 对象，贴近飞书 200 组件上限口径。"""
     if isinstance(node, list):
         return sum(_count_card_elements(item) for item in node)
     if not isinstance(node, dict):
         return 0
     total = 1 if "tag" in node else 0
-    for key in ("elements", "columns"):
-        child = node.get(key)
-        if isinstance(child, list):
+    for child in node.values():
+        if isinstance(child, (dict, list)):
             total += _count_card_elements(child)
     return total
 
@@ -1581,6 +1608,7 @@ def build_result_card(
     extract_heading_title: bool = True,
     width_mode: str = "",
     theme_color: str = "blue",
+    model_label: str = "",
 ) -> dict:
     """构造最终结果的 Card JSON 2.0 字典（双端自适应、各机器人主题配色、可选折叠轨迹与操作栏）。"""
     if extract_heading_title:
@@ -1630,6 +1658,7 @@ def build_result_card(
         "header": build_card_header(
             resolved_title,
             template=template,
+            subtitle=model_label,
             tags=tags or None,
         ),
         "body": {"elements": elements},
@@ -1768,6 +1797,7 @@ def send_card(
     reply_to_message_id: str = "",
     delivery_info: dict | None = None,
     theme_color: str = "blue",
+    model_label: str = "",
     _allow_chunk: bool = True,
 ) -> str | None:
     """用飞书 Card JSON 2.0 发送内容，支持原位图片内嵌、原生表格、长代码折叠与 28KB 保护。"""
@@ -1844,6 +1874,7 @@ def send_card(
         collapse_code_lines=collapse_code_lines,
         width_mode=forced_width,
         theme_color=resolved_theme,
+        model_label=model_label,
     )
 
     if not has_extras:

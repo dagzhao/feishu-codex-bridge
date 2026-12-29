@@ -104,3 +104,161 @@ def test_instance_helpers():
 
     instance_explicit = get_instance_name({"instance": "custom"}, cfg_path)
     assert instance_explicit == "custom"
+
+
+@patch.object(agy, "_run_once")
+def test_run_agy_quota_error_retries_with_fallback_model(mock_run):
+    """主模型返回 quota 错误时自动切换备用模型重试一次。"""
+    models = []
+
+    def fake_run(cmd, workdir, env, timeout):
+        models.append(cmd[cmd.index("--model") + 1])
+        if len(models) == 1:
+            return (
+                0,
+                json.dumps({
+                    "conversation_id": "cid-quota",
+                    "status": "ERROR",
+                    "response": "",
+                    "error": "third-party quota reached: Claude and GPT models quota exhausted",
+                }),
+                "",
+                False,
+            )
+        return (
+            0,
+            json.dumps({
+                "conversation_id": "cid-quota",
+                "status": "SUCCESS",
+                "response": "fallback ok",
+            }),
+            "",
+            False,
+        )
+
+    mock_run.side_effect = fake_run
+    saved = []
+    text = agy.run_agy(
+        "hi",
+        "agy",
+        "/tmp",
+        300,
+        model="claude-sonnet-5-5-high",
+        fallback_model="gemini-4-neon-high",
+        on_session_id=saved.append,
+    )
+    assert text == "fallback ok"
+    assert models == ["claude-sonnet-5-5-high", "gemini-4-neon-high"]
+    assert saved == ["cid-quota"]
+
+
+@patch.object(agy, "_run_once")
+def test_run_agy_non_quota_error_does_not_fallback(mock_run):
+    """普通错误不应触发跨模型重试，避免重复执行任务。"""
+    mock_run.return_value = (
+        0,
+        json.dumps({
+            "conversation_id": "cid-err",
+            "status": "ERROR",
+            "response": "",
+            "error": "invalid request: prompt rejected",
+        }),
+        "",
+        False,
+    )
+    text = agy.run_agy(
+        "hi",
+        "agy",
+        "/tmp",
+        300,
+        model="claude-sonnet-5-5-high",
+        fallback_model="gemini-4-neon-high",
+    )
+    assert "Antigravity 执行失败" in text
+    assert mock_run.call_count == 1
+
+
+def test_run_agy_stream_quota_error_retries_with_fallback_model():
+    """流式模式同样在 quota 错误时切换备用模型一次，并推送状态提示。"""
+    calls = []
+    events = []
+
+    def fake_stream(cmd, workdir, env, timeout, **kwargs):
+        calls.append(cmd[cmd.index("--model") + 1])
+        if len(calls) == 1:
+            return (
+                0,
+                {
+                    "conversation_id": "cid-stream",
+                    "status": "ERROR",
+                    "response": "",
+                    "error": "resource exhausted: quota limit reached",
+                },
+                "",
+                "",
+                False,
+                False,
+            )
+        return (
+            0,
+            {
+                "conversation_id": "cid-stream",
+                "status": "SUCCESS",
+                "response": "stream fallback ok",
+            },
+            "",
+            "",
+            False,
+            False,
+        )
+
+    with patch.object(agy, "_run_stream", side_effect=fake_stream):
+        text = agy.run_agy(
+            "hi",
+            "agy",
+            "/tmp",
+            300,
+            model="claude-sonnet-5-5-high",
+            fallback_model="gemini-4-neon-high",
+            on_event=events.append,
+        )
+    assert text == "stream fallback ok"
+    assert calls == ["claude-sonnet-5-5-high", "gemini-4-neon-high"]
+    assert any(
+        ev.get("type") == "status" and "自动切换" in ev.get("message", "")
+        for ev in events
+    )
+
+
+def test_backend_passes_agy_fallback_model_from_config(monkeypatch):
+    captured = {}
+
+    def fake_run(prompt, bin_path, workdir, timeout, **kwargs):
+        captured.update(kwargs)
+        return "ok"
+
+    monkeypatch.setattr(BACKENDS["agy"], "run", fake_run)
+    out = run_task(
+        BACKENDS["agy"],
+        {
+            "backend": "agy",
+            "agy_model": "claude-sonnet-5-5-high",
+            "agy_fallback_model": "gemini-4-neon-high",
+        },
+        "hi",
+        workdir="/tmp",
+        timeout=30,
+    )
+    assert out == "ok"
+    assert captured["model"] == "claude-sonnet-5-5-high"
+    assert captured["fallback_model"] == "gemini-4-neon-high"
+
+
+def test_quota_regex_not_too_broad():
+    from feishu_codex_bridge.agy import _is_quota_error
+
+    assert _is_quota_error("429 Too Many Requests")
+    assert _is_quota_error("RESOURCE_EXHAUSTED: quota exceeded")
+    assert _is_quota_error("no capacity available for model")
+    assert not _is_quota_error("file /tmp/x4290.txt not found")
+    assert not _is_quota_error("increase capacity of the buffer")

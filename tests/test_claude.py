@@ -300,7 +300,7 @@ def test_backup_env_not_used_on_timeout(tmp_path):
     """超时不触发备用 key（任务可能仍在执行，重试会重复执行）。"""
     script = """#!/bin/sh
 echo "$ANTHROPIC_AUTH_TOKEN" >> tokens.log
-sleep 5
+sleep 30
 echo '{"result":"late","is_error":false}'
 """
     result = run_claude(

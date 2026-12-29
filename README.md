@@ -54,7 +54,7 @@
 - **Antigravity（`agy`）**：
   - `agy_bin`：`agy` 路径（留空自动解析 `PATH` → `~/.local/bin/agy`）
   - `agy_permission_mode`：默认 `"bypassPermissions"`（`--dangerously-skip-permissions`）
-  - `agy_model` / `agy_effort`：可选模型名与推理强度（如 `"high"`）
+  - `agy_model` / `agy_fallback_model` / `agy_effort`：主模型（默认建议 `claude-sonnet-5-5-high`）、备用模型（主模型返回 quota 错误时自动切换，如 `gemini-4-neon-high`）与推理强度（如 `"high"`）
 - **Claude Code（`claude`）**：
   - `claude_bin`：`claude` 路径（留空自动解析 `PATH` → `~/.local/bin/claude`）
   - `claude_env`：注入子进程的环境变量字典（LaunchAgent 不读 `~/.zshrc`，`ANTHROPIC_AUTH_TOKEN` 需填在此处）

@@ -238,6 +238,32 @@ def test_card_fits_limits_counts_nested_elements_recursively():
     assert _card_fits_limits(nested_card) is False
 
 
+def test_progress_card_step_row_limit_stays_under_feishu_component_cap():
+    """进度卡插满最大步骤行并展开停止确认时，递归组件总数仍须低于飞书 200 上限。"""
+    from feishu_codex_bridge.feishu import MAX_CARD_ELEMENTS, _count_card_elements
+    from feishu_codex_bridge.streaming import (
+        MAX_DISPLAYED_STEP_ROWS,
+        build_step_row_element,
+    )
+
+    client = _make_cardkit_client(cardkit_ok=True)
+    sess = TaskStreamSession(
+        client,
+        "oc_1",
+        backend_label="Antigravity",
+        task_id="t_cap_rows",
+        prompt_preview="cap",
+        config={"streaming_enabled": True},
+    )
+    sess._completed_rows = [
+        build_step_row_element(i + 1, "cmd", 0.1)
+        for i in range(MAX_DISPLAYED_STEP_ROWS)
+    ]
+    sess._confirming_stop = True
+    card = sess._build_progress_card(streaming_mode=True)
+    assert _count_card_elements(card) <= MAX_CARD_ELEMENTS
+
+
 def test_long_task_failure_compact_card_uses_error_icon_not_checkmark():
     client = _make_cardkit_client(cardkit_ok=True)
     sess = TaskStreamSession(
@@ -1395,7 +1421,34 @@ def test_session_controls_separated_from_task_actions_and_follow_ups():
     assert elems[2]["columns"][1]["elements"][0]["placeholder"]["content"] == "历史会话"
 
     # Follow-up 追问气泡只放内容追问，绝不混入「新会话」
-    for txt, st in [("短答复", "success"), ("长" * 700, "success"), ("停了", "stopped"), ("错", "error")]:
+    for txt, st in [("短答复", "success"), ("长" * 700, "success"), ("错", "error")]:
         sug = bridge_mod._build_follow_up_suggestions(txt, st)
         assert sug
         assert all("新会话" not in item and "新建对话" not in item for item in sug)
+
+    # 停止/超时卡片已带「接着继续」按钮，气泡不得重复
+    for st in ("stopped", "timeout"):
+        assert bridge_mod._build_follow_up_suggestions("停了", st) == []
+
+
+def test_short_model_name_and_header_subtitle():
+    """模型简称为纯字符串处理，并作为卡片副标题；兜底降级事件更新简称。"""
+    from feishu_codex_bridge.feishu import build_result_card, short_model_name
+    from feishu_codex_bridge.streaming import TaskStreamSession
+
+    assert short_model_name("claude-sonnet-5-5-high") == "Sonnet 5.5"
+    assert short_model_name("gemini-4-neon-high") == "Neon 4"
+    assert short_model_name("") == ""
+    assert short_model_name(None) == ""
+
+    card = build_result_card("ok", model_label="Sonnet 5.5")
+    assert card["header"]["subtitle"]["content"] == "Sonnet 5.5"
+    assert "subtitle" not in build_result_card("ok")["header"]
+
+    sess = TaskStreamSession(
+        object(), "c", backend_label="Antigravity", task_id="t", prompt_preview="p",
+        config={}, model_label="Sonnet 5.5",
+    )
+    sess._mode = "patch"
+    sess.handle_event({"type": "model", "model": "gemini-4-neon-high"})
+    assert sess.model_label == "Neon 4"
