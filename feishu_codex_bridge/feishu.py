@@ -1007,12 +1007,13 @@ def _action_button_column(
     *,
     btn_type: str = "text",
     icon_token: str | None = None,
+    size: str = "small",
 ) -> dict:
     """构造 Card JSON 2.0 交互按钮列（移动端自动折行，电脑端紧凑横排）。"""
     btn: dict = {
         "tag": "button",
         "type": btn_type,
-        "size": "small",
+        "size": size,
         "text": {"tag": "plain_text", "content": label},
         "behaviors": [{"type": "callback", "value": value}],
     }
@@ -1030,14 +1031,15 @@ def _session_action_column(
     label: str,
     cmd: str,
     icon_token: str,
-    btn_type: str = "text",
+    btn_type: str = "default",
 ) -> dict:
-    """构造卡片 JSON 2.0 底部会话操作按钮所在的单列。"""
+    """构造卡片 JSON 2.0 底部会话操作按钮所在的单列（与「历史会话」下拉同为描边样式、同高 medium）。"""
     return _action_button_column(
         label,
         {"cmd": cmd},
         btn_type=btn_type,
         icon_token=icon_token,
+        size="medium",
     )
 
 
@@ -1051,7 +1053,7 @@ def _session_history_select_column(history_options: list[dict]) -> dict:
             {
                 "tag": "select_static",
                 "name": "session_history",
-                "type": "text",
+                "type": "default",
                 "width": "default",
                 "placeholder": {"tag": "plain_text", "content": "历史会话"},
                 "behaviors": [{"type": "callback", "value": {"cmd": "/switch"}}],

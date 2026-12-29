@@ -79,8 +79,8 @@ def test_build_session_action_elements_has_new_button_and_history_select():
     assert new_btn["tag"] == "button"
     assert new_btn["text"]["content"] == "新建对话"
     assert new_btn["behaviors"] == [{"type": "callback", "value": {"cmd": "/new"}}]
-    assert new_btn["type"] == "text"
-    assert new_btn["size"] == "small"
+    assert new_btn["type"] == "default"
+    assert new_btn["size"] == "medium"
     assert new_btn["icon"]["tag"] == "standard_icon"
 
     # 有历史选项时渲染「新建对话」+「历史会话」下拉单选（Card JSON 2.0 select_static + behaviors）
@@ -95,7 +95,7 @@ def test_build_session_action_elements_has_new_button_and_history_select():
     assert len(col_set["columns"]) == 2
     sel = col_set["columns"][1]["elements"][0]
     assert sel["tag"] == "select_static"
-    assert sel["type"] == "text"
+    assert sel["type"] == "default"
     assert sel["placeholder"]["content"] == "历史会话"
     assert sel["behaviors"] == [{"type": "callback", "value": {"cmd": "/switch"}}]
     assert "value" not in sel
