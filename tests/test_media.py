@@ -19,6 +19,7 @@ from feishu_codex_bridge.media import (
     download_attachment,
     extract_attachments,
     extract_outgoing_media,
+    format_ack_preview,
     format_ack_summary,
     get_inbox_dir,
     get_outbox_dir,
@@ -26,6 +27,32 @@ from feishu_codex_bridge.media import (
     send_image,
     send_outgoing_media,
 )
+
+
+def test_format_ack_preview_short_text():
+    assert format_ack_preview("帮我查一下路由器状态") == "帮我查一下路由器状态"
+
+
+def test_format_ack_preview_truncates_long_text():
+    preview = format_ack_preview("这是一条非常非常长的指令" * 10)
+    assert len(preview) <= 20
+    assert preview.endswith("…")
+
+
+def test_format_ack_preview_collapses_whitespace():
+    assert format_ack_preview("第一行\n第二行\t第三行") == "第一行 第二行 第三行"
+
+
+def test_format_ack_summary_truncates_text_but_keeps_attachment_tags():
+    downloaded = [
+        media_mod.DownloadedAttachment(
+            kind="image", key="img_test", path=Path("/tmp/a.png"), original_name=""
+        )
+    ]
+    summary = format_ack_summary("这是一条非常非常长的指令" * 10, downloaded)
+    assert summary.startswith("[图片 x1] ")
+    assert len(summary) == len("[图片 x1] ") + 20
+    assert summary.endswith("…")
 
 
 def _make_event(

@@ -40,6 +40,7 @@ DEFAULT_MAX_INBOX_MB = 100.0
 DEFAULT_MAX_DOWNLOAD_MB = 30.0
 DEFAULT_MAX_SEND_PER_REPLY = 5
 DEFAULT_CLEANER_INTERVAL_SEC = 1800.0
+ACK_PREVIEW_LEN = 20
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 FILE_EXTS = frozenset({
@@ -350,10 +351,23 @@ def build_prompt_with_attachments(
     )
 
 
-def format_ack_summary(text: str, downloaded: list[DownloadedAttachment]) -> str:
+def format_ack_preview(text: str, limit: int = ACK_PREVIEW_LEN) -> str:
+    """把消息文本压成单行短预览，最多显示 limit 个字符（超出用省略号）。"""
+    compact = " ".join(text.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(1, limit - 1)].rstrip() + "…"
+
+
+def format_ack_summary(
+    text: str,
+    downloaded: list[DownloadedAttachment],
+    text_limit: int = ACK_PREVIEW_LEN,
+) -> str:
     """生成给用户的简短确认文案（不暴露内部本地路径提示词）。"""
+    preview = format_ack_preview(text, text_limit)
     if not downloaded:
-        return text[:500]
+        return preview
     img_count = sum(1 for d in downloaded if d.kind == "image")
     file_names = [d.original_name or d.path.name for d in downloaded if d.kind != "image"]
     tags: list[str] = []
@@ -364,8 +378,8 @@ def format_ack_summary(text: str, downloaded: list[DownloadedAttachment]) -> str
     if len(file_names) > 3:
         tags.append(f"等 {len(file_names)} 个文件")
     prefix = f"[{' / '.join(tags)}]"
-    if text:
-        return f"{prefix} {text[:450]}"
+    if preview:
+        return f"{prefix} {preview}"
     return prefix
 
 

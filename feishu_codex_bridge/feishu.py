@@ -260,18 +260,45 @@ def _session_action_column(
     }
 
 
+def _session_history_select_column(history_options: list[dict]) -> dict:
+    """构造卡片 JSON 2.0 底部的「历史会话」下拉单选列（select_static）。"""
+    return {
+        "tag": "column",
+        "width": "auto",
+        "elements": [
+            {
+                "tag": "select_static",
+                "name": "session_history",
+                "type": "text",
+                "width": "default",
+                "placeholder": {"tag": "plain_text", "content": "历史会话"},
+                "behaviors": [
+                    {"type": "callback", "value": {"cmd": "/switch"}}
+                ],
+                "options": [
+                    {
+                        "text": {"tag": "plain_text", "content": opt["label"]},
+                        "value": opt["value"],
+                    }
+                    for opt in history_options
+                ],
+            }
+        ],
+    }
+
+
 def build_session_action_elements(
     *,
     include_new: bool = True,
-    include_before: bool = True,
+    history_options: list[dict] | None = None,
     extra_columns: list[dict] | None = None,
 ) -> list[dict]:
-    """构造卡片 JSON 2.0 底部的分割线与轻量化会话操作按钮行。"""
+    """构造卡片 JSON 2.0 底部的分割线与轻量化会话操作行（新建对话 / 历史会话下拉）。"""
     columns: list[dict] = list(extra_columns or [])
     if include_new:
         columns.append(_session_action_column("新建对话", "/new", "add-chat_outlined"))
-    if include_before:
-        columns.append(_session_action_column("上一会话", "/before", "chat-history_outlined"))
+    if history_options:
+        columns.append(_session_history_select_column(history_options))
     if not columns:
         return []
     return [
@@ -326,16 +353,16 @@ def send_action_card(
     text: str,
     *,
     include_new: bool = True,
-    include_before: bool = True,
+    history_options: list[dict] | None = None,
     title: str = "",
 ) -> None:
-    """发送带轻量化会话操作按钮的简洁状态卡片（Card JSON 2.0）。"""
+    """发送带轻量化会话操作栏的简洁状态卡片（Card JSON 2.0）。"""
     safe_text = _sanitize_card_markdown(text)
     elements: list[dict] = [{"tag": "markdown", "content": safe_text}]
     elements.extend(
         build_session_action_elements(
             include_new=include_new,
-            include_before=include_before,
+            history_options=history_options,
         )
     )
     card: dict = {
@@ -358,13 +385,15 @@ def send_card(
     title: str = "🤖 DSH 执行结果",
     open_id: str = "",
     config: dict | None = None,
+    *,
+    history_options: list[dict] | None = None,
 ) -> None:
     """用飞书消息卡片发送内容，markdown 会被渲染（表格转 column_set 多列组件）。
 
     - 文本较短（<= doc_threshold）：直接渲染单张卡片。
     - 文本较长（> doc_threshold 且 auto_create_doc 为真）：自动创建飞书云文档，并在卡片中展示摘要与直接查看按钮。
     - 若云文档创建失败：默认降级为单张完整卡片发送（不分页打扰），若配置 chunk_on_fallback 为真才分段。
-    - 若配置 card_session_actions 为真：升级为 Card JSON 2.0 并在底部附加轻量化「新建对话 / 上一会话」按钮（纯文本也走卡片渲染）。
+    - 若配置 card_session_actions 为真：升级为 Card JSON 2.0 并在底部附加轻量化「新建对话 / 历史会话」操作栏（纯文本也走卡片渲染）。
     """
     config = config or {}
     doc_threshold = int(config.get("doc_threshold", 1500))
@@ -384,6 +413,7 @@ def send_card(
                 title,
                 summary,
                 show_session_actions=show_session_actions,
+                history_options=history_options if show_session_actions else None,
             )
             LOGGER.info("已成功生成飞书云文档并投递卡片: doc_id=%s doc_url=%s", doc_id, doc_url)
             return
@@ -397,6 +427,7 @@ def send_card(
                     title=title,
                     chunk_size=doc_threshold,
                     show_session_actions=show_session_actions,
+                    history_options=history_options if show_session_actions else None,
                 )
                 return
 
@@ -418,7 +449,8 @@ def send_card(
                 "template": "blue",
             },
             "body": {
-                "elements": elements + build_session_action_elements(),
+                "elements": elements
+                + build_session_action_elements(history_options=history_options),
             },
         }
     else:
@@ -681,6 +713,7 @@ def send_doc_card(
     summary: str,
     *,
     show_session_actions: bool = False,
+    history_options: list[dict] | None = None,
 ) -> None:
     """发送包含飞书云文档跳转按钮的卡片（Card JSON 2.0，分端在客户端内打开）。"""
     safe_summary = _sanitize_card_markdown(summary)
@@ -713,7 +746,7 @@ def send_doc_card(
                 {"tag": "markdown", "content": summary_md},
                 *build_session_action_elements(
                     include_new=show_session_actions,
-                    include_before=show_session_actions,
+                    history_options=history_options if show_session_actions else None,
                     extra_columns=[doc_btn_col],
                 ),
             ],
@@ -730,12 +763,14 @@ def send_chunked_cards(
     chunk_size: int = 1500,
     *,
     show_session_actions: bool = False,
+    history_options: list[dict] | None = None,
 ) -> None:
     """分段卡片发送：当无法生成云文档时降级使用，避免消息被飞书截断。"""
     chunks = _split_text_chunks(text, max_chars=chunk_size)
     total = len(chunks)
     for idx, chunk in enumerate(chunks, 1):
         sub_title = f"{title} ({idx}/{total})" if total > 1 else title
+        is_last = idx == total
         send_card(
             client,
             chat_id,
@@ -743,8 +778,9 @@ def send_chunked_cards(
             title=sub_title,
             config={
                 "auto_create_doc": False,
-                "card_session_actions": bool(show_session_actions and idx == total),
+                "card_session_actions": bool(show_session_actions and is_last),
             },
+            history_options=history_options if (show_session_actions and is_last) else None,
         )
 
 

@@ -512,6 +512,32 @@ def test_handle_message_dispatches_to_backend(monkeypatch):
     assert cards[0][1] == "🤖 Claude 执行结果"
 
 
+def test_handle_message_truncates_ack_preview(monkeypatch):
+    """确认提示里的用户消息预览最多显示 20 个字符。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+
+    sent_texts = []
+    monkeypatch.setattr(bridge_mod, "run_task", lambda *a, **kw: "结果")
+    monkeypatch.setattr(
+        bridge_mod, "send_text", lambda client, chat_id, text: sent_texts.append(text)
+    )
+    monkeypatch.setattr(
+        bridge_mod, "send_card", lambda client, chat_id, text, **kw: None
+    )
+    config = {
+        "backend": "claude",
+        "workdir": "/tmp/x",
+        "allowed_open_ids": ["ou_test"],
+    }
+    long_text = "这是一条非常非常长的指令，需要在确认消息里被截断显示" * 10
+    bridge_mod.handle_message(make_event(long_text), config, object())
+
+    ack = next(t for t in sent_texts if "开始处理" in t)
+    preview = ack.split("\n", 1)[1]
+    assert len(preview) <= 20
+    assert preview.endswith("…")
+
+
 def test_single_instance_guard(tmp_path, monkeypatch):
     """flock 单实例保护：占用锁后第二次获取失败（拒绝重复启动）。"""
     import feishu_codex_bridge.bridge as bridge_mod
@@ -549,8 +575,8 @@ def test_before_restores_session_after_reset(tmp_path, monkeypatch):
     assert bridge_mod._shared_session_id(dsh) == sid1
 
 
-def test_before_toggles_between_current_and_previous_only(tmp_path, monkeypatch):
-    """只保留最近 1 个上一个会话，多次 /before 在当前与上一个之间轮换切换。"""
+def test_before_cycles_up_to_five_previous_sessions_in_time_order(tmp_path, monkeypatch):
+    """按时间顺序最多保留前 5 个历史会话，连续 /before 循环切换且不破坏原始时间顺序。"""
     import feishu_codex_bridge.bridge as bridge_mod
     from feishu_codex_bridge.backend import get_backend
 
@@ -561,40 +587,198 @@ def test_before_toggles_between_current_and_previous_only(tmp_path, monkeypatch)
     # 没有任何历史时直接 /before
     assert "没有可切换的上一个会话记录" in bridge_mod.handle_commands("/before", claude)
 
-    s1 = bridge_mod._shared_session_id(claude, title="会话一")
-    bridge_mod._reset_shared_session(claude)
-    s2 = bridge_mod._shared_session_id(claude, title="会话二")
-    bridge_mod._reset_shared_session(claude)
-    s3 = bridge_mod._shared_session_id(claude, title="会话三")
-    assert len({s1, s2, s3}) == 3
+    # 依次建立 7 个会话（时间戳递增）
+    now = 1_700_000_000.0
+    monkeypatch.setattr(bridge_mod.time, "time", lambda: now)
+    sids = []
+    for idx in range(1, 8):
+        now += 60.0
+        sid = bridge_mod._shared_session_id(claude, title=f"会话{idx}")
+        sids.append(sid)
+        if idx < 7:
+            bridge_mod._reset_shared_session(claude)
 
-    # 仅保留最近 1 个上一个会话（S2），不保存 S1，也不再写 history 列表
+    assert len(set(sids)) == 7
+    s1, s2, s3, s4, s5, s6, s7 = sids
+
+    # 当前为 S7，previous 按时间由新到旧保留前 5 个 [S6, S5, S4, S3, S2]，最旧的 S1 被淘汰
     saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
     assert "history" not in saved
-    assert saved["id"] == s3
-    assert saved["previous"]["id"] == s2
+    assert saved["id"] == s7
+    assert [item["id"] for item in saved["previous"]] == [s6, s5, s4, s3, s2]
 
-    # 第 1 次 /Before（大小写不敏感）→ S3 切到 S2（previous 变为 S3）
-    r1 = bridge_mod.handle_commands("/Before", claude)
-    assert "已切回上一个会话" in r1
-    assert "会话二" in r1
-    assert bridge_mod._shared_session_id(claude) == s2
+    # 连续按「上一会话」：S6(2/6) -> S5(3/6) -> S4(4/6) -> S3(5/6) -> S2(6/6) -> S7(1/6) -> S6(2/6)
+    expected_cycle = [
+        ("/Before", s6, "会话6", "2/6"),
+        ("上一个会话", s5, "会话5", "3/6"),
+        ("上一会话", s4, "会话4", "4/6"),
+        ("/before", s3, "会话3", "5/6"),
+        ("/before", s2, "会话2", "6/6"),
+        ("/before", s7, "会话7", "1/6"),
+        ("/before", s6, "会话6", "2/6"),
+    ]
+    for cmd, exp_sid, exp_title, exp_pos in expected_cycle:
+        now += 5.0
+        reply = bridge_mod.handle_commands(cmd, claude)
+        assert f"已切回上一个会话（{exp_pos}）" in reply
+        assert exp_title in reply
+        cur = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+        assert cur["id"] == exp_sid
 
-    # 第 2 次中文别名 → S2 切回 S3（两会话之间轮换，不会退到 S1）
-    r2 = bridge_mod.handle_commands("上一个会话", claude)
-    assert "已切回上一个会话" in r2
-    assert "会话三" in r2
-    assert bridge_mod._shared_session_id(claude) == s3
+    # 在当前 S6 下发新消息后，S6 成为最新活跃会话，previous 自动恢复按时间由新到旧排序
+    now += 60.0
+    assert bridge_mod._shared_session_id(claude, title="继续聊会话6") == s6
+    saved_after_chat = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+    assert "switched_at" not in saved_after_chat
+    assert [item["id"] for item in saved_after_chat["previous"]] == [s7, s5, s4, s3, s2]
 
-    # 第 3 次再切 → S3 回到 S2
-    r3 = bridge_mod.handle_commands("/before", claude)
-    assert "已切回上一个会话" in r3
-    assert "会话二" in r3
-    assert bridge_mod._shared_session_id(claude) == s2
+    # 再次按 /before，优先切回最新其他会话 S7
+    now += 5.0
+    r_next = bridge_mod.handle_commands("/before", claude)
+    assert "会话7" in r_next
+    assert "2/6" in r_next
 
 
-def test_before_migrates_legacy_history_list_to_single_previous(tmp_path, monkeypatch):
-    """兼容旧版 history 列表格式：自动只保留最近 1 条为 previous 并清理 history。"""
+def test_session_title_locks_first_message_and_backfills_from_reply_when_placeholder(
+    tmp_path, monkeypatch
+):
+    """同一会话锁定首条有效文字作为摘要不被后续覆盖；首轮纯附件占位时用回复标题或后续文字补填。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+
+    map_file = tmp_path / ".feishu_sessions.json"
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", map_file)
+    claude = get_backend({"backend": "claude"})
+
+    # 1) 首轮有明确文字 → 后续追问与纯图片消息均不覆盖首句摘要
+    s1 = bridge_mod._shared_session_id(claude, title="我阿姨的检测报告 看一下")
+    assert bridge_mod._shared_session_id(claude, title="好的再看看") == s1
+    assert bridge_mod._shared_session_id(claude, title="[图片 x1]") == s1
+    bridge_mod._backfill_session_title(claude, "## 不应覆盖已有首句标题\n正文", session_id=s1)
+    saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+    assert saved["title"] == "我阿姨的检测报告 看一下"
+
+    # 2) 新会话首轮为纯图片占位 → AI 回复带标题时自动补填摘要，且之后不被覆盖
+    bridge_mod._reset_shared_session(claude)
+    s2 = bridge_mod._shared_session_id(claude, title="[图片 x1]")
+    assert s2 != s1
+    bridge_mod._backfill_session_title(
+        claude, "### 甲状腺彩超检测报告分析\n各项指标平稳。", session_id=s2
+    )
+    saved2 = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+    assert saved2["title"] == "甲状腺彩超检测报告分析"
+    assert bridge_mod._shared_session_id(claude, title="谢谢") == s2
+    saved2_after = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+    assert saved2_after["title"] == "甲状腺彩超检测报告分析"
+
+    # 3) 首轮纯图片且回复为错误提示（不补填）→ 第二轮用户发文字时升级为有效摘要
+    bridge_mod._reset_shared_session(claude)
+    s3 = bridge_mod._shared_session_id(claude, title="[文件: report.pdf]")
+    bridge_mod._backfill_session_title(claude, "❌ 执行失败：超时", session_id=s3)
+    assert json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]["title"] == "[文件: report.pdf]"
+    assert bridge_mod._shared_session_id(claude, title="帮我总结这份体检 PDF") == s3
+    assert json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]["title"] == "帮我总结这份体检 PDF"
+
+    # 4) 竞态保护：任务执行期间切到其他会话或重置，旧任务结束补填不会写错到当前会话
+    bridge_mod._reset_shared_session(claude)
+    s4 = bridge_mod._shared_session_id(claude, title="[图片 x1]")
+    assert s4 != s3
+    bridge_mod._backfill_session_title(
+        claude, "### 旧会话回复标题", session_id=s3
+    )
+    assert json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]["title"] == "[图片 x1]"
+    bridge_mod._backfill_session_title(claude, "### 空 session_id 不应写入", session_id="")
+    assert json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]["title"] == "[图片 x1]"
+
+
+def test_extract_reply_summary_preserves_normal_numbers_and_parentheses():
+    """_extract_reply_summary 只去 Markdown 前缀与列表编号，不误删正常数字与括号开头。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+
+    assert bridge_mod._extract_reply_summary("3 个要点：第一点很重要") == "3 个要点：第一点很重要"
+    assert bridge_mod._extract_reply_summary("2026 年检查结果正常") == "2026 年检查结果正常"
+    assert bridge_mod._extract_reply_summary("（一）检查结果汇总") == "（一）检查结果汇总"
+    assert bridge_mod._extract_reply_summary("-3℃ 今日降温提醒") == "-3℃ 今日降温提醒"
+    assert bridge_mod._extract_reply_summary("1. 检查结果汇总") == "检查结果汇总"
+    assert bridge_mod._extract_reply_summary("2）注意事项说明") == "注意事项说明"
+    assert bridge_mod._extract_reply_summary("> ### 3、**核心结论**：") == "核心结论"
+    assert bridge_mod._extract_reply_summary("- 血常规指标正常") == "血常规指标正常"
+
+
+def test_handle_message_sends_card_even_if_backfill_fails(tmp_path, monkeypatch):
+    """_backfill_session_title 异常只记日志，不阻断结果卡片发送；agy 首轮回调后也能准确补填。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", tmp_path / ".feishu_sessions.json")
+    monkeypatch.setattr(bridge_mod, "_STATE_FILE", tmp_path / ".bridge_state.json")
+
+    cards = []
+    monkeypatch.setattr(bridge_mod, "send_text", lambda *a, **k: None)
+    monkeypatch.setattr(
+        bridge_mod, "send_card", lambda client, chat_id, text, **kw: cards.append(text)
+    )
+    monkeypatch.setattr(bridge_mod, "run_task", lambda *a, **kw: "最终执行结果")
+    monkeypatch.setattr(
+        bridge_mod,
+        "_backfill_session_title",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("模拟补填异常")),
+    )
+
+    config = {
+        "backend": "claude",
+        "workdir": str(tmp_path),
+        "allowed_open_ids": ["ou_test"],
+    }
+    bridge_mod.handle_message(make_event("测试容错"), config, object())
+    assert cards == ["最终执行结果"]
+
+
+def test_before_cycles_five_sessions_after_new_and_preserves_order_on_mid_cycle_new(
+    tmp_path, monkeypatch
+):
+    """/new 后仅剩前 5 个历史会话可循环；切换中途再 /new 仍按真实时间保留最新 5 个。"""
+    import feishu_codex_bridge.bridge as bridge_mod
+    from feishu_codex_bridge.backend import get_backend
+
+    map_file = tmp_path / ".feishu_sessions.json"
+    monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", map_file)
+    claude = get_backend({"backend": "claude"})
+
+    now = 1_700_000_000.0
+    monkeypatch.setattr(bridge_mod.time, "time", lambda: now)
+    sids = []
+    for idx in range(1, 7):
+        now += 60.0
+        sids.append(bridge_mod._shared_session_id(claude, title=f"话题{idx}"))
+        if idx < 6:
+            bridge_mod._reset_shared_session(claude)
+
+    s1, s2, s3, s4, s5, s6 = sids
+
+    # 切换中途停留在 S4，未发新消息直接点 /new：应按真实时间保留 [S6, S5, S4, S3, S2]（淘汰最旧的 S1）
+    now += 10.0
+    bridge_mod.handle_commands("/before", claude)  # -> S5
+    now += 10.0
+    bridge_mod.handle_commands("/before", claude)  # -> S4
+    now += 10.0
+    bridge_mod._reset_shared_session(claude)
+
+    saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+    assert saved["id"] == ""
+    assert [item["id"] for item in saved["previous"]] == [s6, s5, s4, s3, s2]
+
+    # /new 之后连续按 /before：在 5 个历史会话之间循环 S6(1/5) -> S5(2/5) -> ... -> S2(5/5) -> S6(1/5)
+    expected = [(s6, "1/5"), (s5, "2/5"), (s4, "3/5"), (s3, "4/5"), (s2, "5/5"), (s6, "1/5")]
+    for exp_sid, exp_pos in expected:
+        now += 5.0
+        reply = bridge_mod.handle_commands("/before", claude)
+        assert f"（{exp_pos}）" in reply
+        cur = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
+        assert cur["id"] == exp_sid
+
+
+def test_before_migrates_legacy_single_previous_and_history_list(tmp_path, monkeypatch):
+    """兼容旧版单条 previous 字典与旧版 history 列表格式，自动迁移为列表并按时间保留前 5 条。"""
     import feishu_codex_bridge.bridge as bridge_mod
     from feishu_codex_bridge.backend import get_backend
 
@@ -602,17 +786,18 @@ def test_before_migrates_legacy_history_list_to_single_previous(tmp_path, monkey
     s0 = "00000000-0000-4000-8000-000000000000"
     s1 = "11111111-1111-4111-8111-111111111111"
     s2 = "22222222-2222-4222-8222-222222222222"
+    # 1) 旧版 history 列表（旧到新追加）
     map_file.write_text(
         json.dumps(
             {
                 "sessions": {
                     "agy": {
                         "id": s2,
-                        "active_at": time.time(),
+                        "active_at": 300.0,
                         "title": "当前会话",
                         "history": [
-                            {"id": s0, "title": "更早会话"},
-                            {"id": s1, "title": "上一个会话"},
+                            {"id": s0, "active_at": 100.0, "title": "更早会话"},
+                            {"id": s1, "active_at": 200.0, "title": "上一个会话"},
                         ],
                     }
                 }
@@ -628,7 +813,39 @@ def test_before_migrates_legacy_history_list_to_single_previous(tmp_path, monkey
     saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["agy"]
     assert "history" not in saved
     assert saved["id"] == s1
-    assert saved["previous"]["id"] == s2
+    assert [item["id"] for item in saved["previous"]] == [s0, s2]
+
+    # 再按一次应切到 s0，而不是丢掉 s0
+    reply2 = bridge_mod.handle_commands("/before", agy)
+    assert "更早会话" in reply2
+    assert json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["agy"]["id"] == s0
+
+    # 2) 旧版单条 dict 格式的 previous 也可无缝切换并升级为列表
+    map_file.write_text(
+        json.dumps(
+            {
+                "sessions": {
+                    "agy": {
+                        "id": s2,
+                        "active_at": 300.0,
+                        "title": "当前会话",
+                        "previous": {
+                            "id": s1,
+                            "active_at": 200.0,
+                            "title": "单条旧格式",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    reply3 = bridge_mod.handle_commands("/before", agy)
+    assert "单条旧格式" in reply3
+    saved3 = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["agy"]
+    assert saved3["id"] == s1
+    assert isinstance(saved3["previous"], list)
+    assert [item["id"] for item in saved3["previous"]] == [s2]
 
 
 def test_before_after_idle_timeout_both_paths(tmp_path, monkeypatch):
@@ -640,32 +857,32 @@ def test_before_after_idle_timeout_both_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", map_file)
     claude = get_backend({"backend": "claude"})
 
+    now = 1_700_000_000.0
+    monkeypatch.setattr(bridge_mod.time, "time", lambda: now)
+
     s0 = bridge_mod._shared_session_id(claude, idle_timeout_sec=600, title="更早会话")
     bridge_mod._reset_shared_session(claude)
+    now += 60.0
     s1 = bridge_mod._shared_session_id(claude, idle_timeout_sec=600, title="刚超时会话")
 
     # 路径 A：S1 已空闲超时但还没发新消息 → 发 /before 直接重新激活 S1
-    data = json.loads(map_file.read_text(encoding="utf-8"))
-    data["sessions"]["claude"]["active_at"] = time.time() - 700
-    map_file.write_text(json.dumps(data), encoding="utf-8")
-
+    now += 700.0
     r_reactivate = bridge_mod.handle_commands("/before", claude, idle_timeout_sec=600)
     assert "已重新激活" in r_reactivate
     assert "刚超时会话" in r_reactivate
     assert bridge_mod._shared_session_id(claude, idle_timeout_sec=600) == s1
 
     # 紧接着再发一次 /before（此时 S1 未超时）→ 退回到 S0
+    now += 10.0
     r_prev = bridge_mod.handle_commands("/before", claude, idle_timeout_sec=600)
     assert "已切回上一个会话" in r_prev
     assert bridge_mod._shared_session_id(claude, idle_timeout_sec=600) == s0
 
-    # 路径 B：S0 空闲超时后直接发消息自动轮换为 S2 → 再发 /before 切回 S0
-    data = json.loads(map_file.read_text(encoding="utf-8"))
-    data["sessions"]["claude"]["active_at"] = time.time() - 700
-    map_file.write_text(json.dumps(data), encoding="utf-8")
-
+    # 路径 B：S0 空闲超时后直接发消息自动轮换为 S2 → 再发 /before 按时间顺序依次切回 S0、S1
+    now += 700.0
     s2 = bridge_mod._shared_session_id(claude, idle_timeout_sec=600, title="自动轮换新会话")
     assert s2 != s0
+    now += 5.0
     r_back = bridge_mod.handle_commands("/before", claude, idle_timeout_sec=600)
     assert "已切回上一个会话" in r_back
     assert bridge_mod._shared_session_id(claude, idle_timeout_sec=600) == s0
