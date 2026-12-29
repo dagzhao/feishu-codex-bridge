@@ -1319,7 +1319,8 @@ def test_two_step_stop_confirmation_focuses_continue_and_auto_reverts(monkeypatc
             action=SimpleNamespace(value={"cmd": "/stop_confirm", "task_id": "t_two_step"}, tag="button", option=""),
         )
     )
-    bridge_mod.handle_card_action(ev_confirm, {"backend": "agy"}, client)
+    resp_confirm = bridge_mod.handle_card_action(ev_confirm, {"backend": "agy"}, client)
+    assert resp_confirm.toast is None  # 确认停止也不弹多余 Toast 提示框
     assert cancel_ev.is_set()
     sess.finish("⏹ 任务已手动停止。", title="🤖 测试", status="stopped")
 

@@ -432,17 +432,21 @@ class TaskStreamSession:
                 timer.daemon = True
                 self._stop_confirm_timer = timer
                 timer.start()
-            mode = self._mode
-            card_id = self.card_id
-            message_id = self.message_id
-            action_row = self._build_stop_actions_row()
-            patch_card = (
-                self._build_progress_card(streaming_mode=False)
-                if (mode == "patch" and message_id)
-                else None
-            )
 
+        # 在 _push_lock 内重新读取最新状态与 _closed，避免并发点击乱序或与 finish() 竞态
         with self._push_lock:
+            with self._lock:
+                if self._closed or self._mode == "none":
+                    return False
+                mode = self._mode
+                card_id = self.card_id
+                message_id = self.message_id
+                action_row = self._build_stop_actions_row()
+                patch_card = (
+                    self._build_progress_card(streaming_mode=False)
+                    if (mode == "patch" and message_id)
+                    else None
+                )
             if mode == "cardkit" and card_id:
                 return update_cardkit_element(
                     self.client,

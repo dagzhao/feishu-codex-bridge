@@ -1706,7 +1706,7 @@ def handle_card_action(
         task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
         ok, msg = _cancel_active_task(expected_task_id=task_id)
         LOGGER.info("卡片停止任务: open_id=%s task_id=%s ok=%s", open_id, task_id, ok)
-        return _toast_response("success" if ok else "info", msg)
+        return P2CardActionTriggerResponse({}) if ok else _toast_response("info", msg)
 
     if cmd == "/cancel_queue":
         qid = str(action_value.get("queue_id") or "") if isinstance(action_value, dict) else ""

@@ -1467,7 +1467,7 @@ def update_cardkit_element(
         resp = client.cardkit.v1.card_element.update(req)
         if resp.success():
             return True
-        LOGGER.debug(
+        LOGGER.warning(
             "CardKit 局部更新组件失败: card_id=%s elem=%s seq=%s code=%s msg=%s",
             card_id,
             element_id,
@@ -1476,7 +1476,7 @@ def update_cardkit_element(
             resp.msg,
         )
     except Exception as exc:
-        LOGGER.debug("CardKit 局部更新组件异常: %s", exc)
+        LOGGER.warning("CardKit 局部更新组件异常: %s", exc)
     return False
 
 
