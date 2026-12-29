@@ -2,17 +2,16 @@
 
 ## 项目简介
 
-飞书机器人 → 本机 AI CLI（Claude Code / DSH）的桥接服务：用户在飞书发消息，
-服务按 `config.json` 的 `backend` 开关（默认 `claude`）调用 `claude -p`
-（Claude Code headless）或 `dsh --profile headless` 执行任务，并把结果发回
+飞书机器人 → 本机 AI CLI（Antigravity / Claude Code / DSH）的桥接服务：用户在飞书发消息，
+服务按配置文件的 `backend` 开关（`agy` / `claude` / `dsh`）调用对应 headless CLI 执行任务，并把结果发回
 飞书。使用飞书官方长连接模式，无需公网服务器。支持**固定会话续聊**：桥接层
 为每个后端维护一个固定会话 id（**所有飞书消息共用一个会话**，不区分用户），
-存在 `.feishu_sessions.json` 的 `sessions.<backend>` 分区里（真·多轮上下文）；
+存在 `.feishu_sessions*.json` 的 `sessions.<backend>` 分区里（真·多轮上下文）；
 「新会话」命令轮换当前后端的 id，下次对话走全新上下文；旧会话文件由各自
-后端侧管理（桥接不删会话文件）。切换 backend 时两个分区各自保留，切回来
+后端侧管理（桥接不删会话文件）。切换 backend 时各分区独立保留，切回来
 仍能延续该后端的上下文。
 
-- **agy 后端**（Antigravity CLI）：`agy -p <prompt> --output-format json` 执行非交互任务；
+- **agy 后端**（Antigravity CLI）：`agy -p <prompt> --output-format stream-json` 执行非交互实时流式任务；
   首轮对话自动生成会话 id，后续多轮通过 `--conversation <uuid>` 延续；权限默认
   `bypassPermissions`（映射为 `--dangerously-skip-permissions`）；支持独立机器人配置
   `config.agy.json` 与 LaunchAgent `com.antigravity.feishu-bridge`。
@@ -70,7 +69,7 @@
 - `feishu_codex_bridge/`：主包
   - `config.py`：配置加载、`claude_bin`/`dsh_bin` 解析、启动自检、日志初始化
   - `feishu.py`：飞书客户端、消息解析、权限判断、Card JSON 2.0 / CardKit 2.0 卡片与官方 Docx Markdown 转换
-  - `streaming.py`：单卡原位演变、CardKit 2.0 纯事件驱动双元素 Append-Only 打字机（含 patch 降级）与 60s 长任务推送分流
+  - `streaming.py`：单卡原位演变、CardKit 2.0 异步非阻塞流式会话（增量插行流水线步骤 + Append-Only 正文 + 两段式停止确认 + patch 降级）与 60s 长任务推送分流
   - `media.py`：飞书图片与文件（PDF/Office 等）双向收发、卡片内嵌图预上传、`.feishu_inbox` 过期与容量自动清理
   - `backend.py`：后端注册表（claude / dsh / agy 元数据）与统一分派 `run_task`
   - `claude.py`：调用本机 `claude -p` headless（`stream-json` 实时事件 + 会话快路径 + 双向回退 + 超时/中止）

@@ -1103,6 +1103,30 @@ def _format_status_reply() -> str:
     return "\n".join(lines)
 
 
+def _set_active_task_stop_confirming(
+    confirming: bool,
+    *,
+    expected_task_id: str = "",
+) -> tuple[bool, str]:
+    """异步切换当前运行中任务进度卡的两段式停止确认栏（毫秒级返回不阻塞卡片回调）。"""
+    with _TASK_STATE_LOCK:
+        active = _active_task
+        if active is None:
+            return False, "当前没有正在执行的任务"
+        if expected_task_id and active.get("task_id") != expected_task_id:
+            return False, "该任务已结束"
+        sess = active.get("stream_session")
+    if sess is not None and hasattr(sess, "set_stop_confirming"):
+        threading.Thread(
+            target=sess.set_stop_confirming,
+            args=(confirming,),
+            daemon=True,
+        ).start()
+    if confirming:
+        return True, "请点击右侧「确认停止」，或点击「继续运行」取消"
+    return True, "已取消，任务继续运行"
+
+
 def _cancel_active_task(expected_task_id: str = "") -> tuple[bool, str]:
     """中止当前运行中的任务；返回 (是否成功触发停止, 提示文案)。"""
     with _TASK_STATE_LOCK:
@@ -1666,7 +1690,19 @@ def handle_card_action(
     idle_min = float(config.get("session_idle_timeout_min", 0) or 0)
     idle_sec = idle_min * 60 if idle_min > 0 else None
 
-    if cmd in _STOP_CMDS:
+    if cmd == "/stop_ask":
+        task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
+        ok, msg = _set_active_task_stop_confirming(True, expected_task_id=task_id)
+        LOGGER.info("卡片请求停止确认: open_id=%s task_id=%s ok=%s", open_id, task_id, ok)
+        return _toast_response("info", msg)
+
+    if cmd == "/stop_cancel":
+        task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
+        ok, msg = _set_active_task_stop_confirming(False, expected_task_id=task_id)
+        LOGGER.info("卡片取消停止: open_id=%s task_id=%s ok=%s", open_id, task_id, ok)
+        return _toast_response("info", msg)
+
+    if cmd == "/stop_confirm" or cmd in _STOP_CMDS:
         task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
         ok, msg = _cancel_active_task(expected_task_id=task_id)
         LOGGER.info("卡片停止任务: open_id=%s task_id=%s ok=%s", open_id, task_id, ok)

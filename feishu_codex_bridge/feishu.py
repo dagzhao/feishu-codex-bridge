@@ -1050,19 +1050,28 @@ def build_save_doc_column(doc_key: str) -> dict:
 
 
 def build_stop_task_column(task_id: str, *, highlight: bool = False) -> dict:
-    """构造运行中卡片底部的「停止任务」按钮列（附带飞书原生二次确认弹窗，防止误触）。"""
+    """构造运行中卡片底部的「停止任务」按钮列（点击后原位展开两段式确认，防止误触）。"""
     return _action_button_column(
         "⏹ 停止任务",
-        {"cmd": "/stop", "task_id": task_id},
+        {"cmd": "/stop_ask", "task_id": task_id},
         btn_type="danger_filled" if highlight else "danger",
-        confirm={
-            "title": {"tag": "plain_text", "content": "确认停止当前任务？"},
-            "text": {
-                "tag": "plain_text",
-                "content": "停止后会立即中断执行，并保留已生成的部分内容。",
-            },
-        },
     )
+
+
+def build_stop_confirm_columns(task_id: str) -> list[dict]:
+    """构造两段式停止确认按钮列：左侧主焦点「继续运行」占住原点击位，右侧次按钮「确认停止」。"""
+    return [
+        _action_button_column(
+            "继续运行",
+            {"cmd": "/stop_cancel", "task_id": task_id},
+            btn_type="primary_filled",
+        ),
+        _action_button_column(
+            "确认停止",
+            {"cmd": "/stop_confirm", "task_id": task_id},
+            btn_type="danger",
+        ),
+    ]
 
 
 def build_continue_task_column() -> dict:
@@ -1097,6 +1106,7 @@ def build_session_action_elements(
     include_new: bool = True,
     history_options: list[dict] | None = None,
     extra_columns: list[dict] | None = None,
+    element_id: str | None = None,
 ) -> list[dict]:
     """构造卡片 JSON 2.0 底部的分割线与轻量化操作行（支持手机窄屏自动折行）。"""
     columns: list[dict] = list(extra_columns or [])
@@ -1106,15 +1116,15 @@ def build_session_action_elements(
         columns.append(_session_history_select_column(history_options))
     if not columns:
         return []
-    return [
-        {"tag": "hr"},
-        {
-            "tag": "column_set",
-            "flex_mode": "flow",
-            "horizontal_spacing": "default",
-            "columns": columns,
-        },
-    ]
+    row: dict = {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "default",
+        "columns": columns,
+    }
+    if element_id:
+        row["element_id"] = element_id
+    return [{"tag": "hr"}, row]
 
 
 # ---------------------------------------------------------------------------
@@ -1401,6 +1411,44 @@ def insert_cardkit_elements(
         )
     except Exception as exc:
         LOGGER.debug("CardKit 插入组件异常: %s", exc)
+    return False
+
+
+def update_cardkit_element(
+    client: lark.Client,
+    card_id: str,
+    element_id: str,
+    element: dict,
+    sequence: int,
+) -> bool:
+    """局部替换 CardKit 卡片内的单个组件（如两段式停止确认栏），不干扰上方步骤与流式正文。"""
+    try:
+        req = (
+            lark.cardkit.v1.UpdateCardElementRequest.builder()
+            .card_id(card_id)
+            .element_id(element_id)
+            .request_body(
+                lark.cardkit.v1.UpdateCardElementRequestBody.builder()
+                .element(json.dumps(element, ensure_ascii=False))
+                .uuid(str(uuid.uuid4()))
+                .sequence(sequence)
+                .build()
+            )
+            .build()
+        )
+        resp = client.cardkit.v1.card_element.update(req)
+        if resp.success():
+            return True
+        LOGGER.debug(
+            "CardKit 局部更新组件失败: card_id=%s elem=%s seq=%s code=%s msg=%s",
+            card_id,
+            element_id,
+            sequence,
+            resp.code,
+            resp.msg,
+        )
+    except Exception as exc:
+        LOGGER.debug("CardKit 局部更新组件异常: %s", exc)
     return False
 
 

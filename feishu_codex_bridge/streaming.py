@@ -28,6 +28,7 @@ from .feishu import (
     build_safe_doc_summary,
     build_save_doc_column,
     build_session_action_elements,
+    build_stop_confirm_columns,
     build_stop_task_column,
     create_cardkit_card,
     create_feishu_doc,
@@ -38,6 +39,7 @@ from .feishu import (
     send_doc_card,
     stream_cardkit_element_content,
     update_cardkit_card,
+    update_cardkit_element,
     update_cardkit_settings,
 )
 
@@ -45,6 +47,8 @@ LOGGER = logging.getLogger("feishu_codex_bridge.streaming")
 
 ACTIVE_STEP_ELEMENT_ID = "active_step_md"
 STREAM_ELEMENT_ID = "stream_md"
+STOP_ACTIONS_ELEMENT_ID = "stop_actions_row"
+STOP_CONFIRM_TIMEOUT_SEC = 10.0
 
 DEFAULT_LONG_TASK_NOTIFY_SEC = 60.0
 MAX_RECORDED_STEPS = 40
@@ -333,6 +337,7 @@ class TaskStreamSession:
         self._dirty_stream: bool = False
         self._flushing: bool = False
         self._closed: bool = False
+        self._confirming_stop: bool = False
 
         # _lock 仅保护内存状态（毫秒级极速释放，绝不在锁内做网络 I/O）
         # _push_lock 仅串行化出站 CardKit/patch 请求，确保 sequence 单调且定稿不与流式更新竞态
@@ -341,6 +346,7 @@ class TaskStreamSession:
         self._idle_ev = threading.Event()
         self._idle_ev.set()
         self._debounce_timer: threading.Timer | None = None
+        self._stop_confirm_timer: threading.Timer | None = None
 
     def wait_for_flush(self, timeout: float = 2.0) -> bool:
         """等待当前已派发的后台刷新完成（便于测试与收尾同步）。"""
@@ -388,6 +394,67 @@ class TaskStreamSession:
             return self._stream_cap_text
         return safe
 
+    def _build_stop_actions_row(self) -> dict:
+        cols = (
+            build_stop_confirm_columns(self.task_id)
+            if self._confirming_stop
+            else [build_stop_task_column(self.task_id)]
+        )
+        return {
+            "tag": "column_set",
+            "element_id": STOP_ACTIONS_ELEMENT_ID,
+            "flex_mode": "flow",
+            "horizontal_spacing": "default",
+            "columns": cols,
+        }
+
+    def set_stop_confirming(
+        self,
+        confirming: bool,
+        *,
+        auto_revert_sec: float = STOP_CONFIRM_TIMEOUT_SEC,
+    ) -> bool:
+        """在进度卡底栏切换「两段式停止确认」状态（主焦点「继续运行」在左，「确认停止」在右）。"""
+        with self._lock:
+            if self._closed or self._mode == "none":
+                return False
+            if self._stop_confirm_timer is not None:
+                self._stop_confirm_timer.cancel()
+                self._stop_confirm_timer = None
+            self._confirming_stop = bool(confirming)
+            if self._confirming_stop and auto_revert_sec > 0:
+                timer = threading.Timer(
+                    auto_revert_sec,
+                    self.set_stop_confirming,
+                    args=(False,),
+                    kwargs={"auto_revert_sec": 0.0},
+                )
+                timer.daemon = True
+                self._stop_confirm_timer = timer
+                timer.start()
+            mode = self._mode
+            card_id = self.card_id
+            message_id = self.message_id
+            action_row = self._build_stop_actions_row()
+            patch_card = (
+                self._build_progress_card(streaming_mode=False)
+                if (mode == "patch" and message_id)
+                else None
+            )
+
+        with self._push_lock:
+            if mode == "cardkit" and card_id:
+                return update_cardkit_element(
+                    self.client,
+                    card_id,
+                    STOP_ACTIONS_ELEMENT_ID,
+                    action_row,
+                    self._next_seq(),
+                )
+            if mode == "patch" and message_id and patch_card is not None:
+                return patch_interactive_card(self.client, message_id, patch_card)
+        return False
+
     def _build_progress_card(
         self,
         *,
@@ -422,10 +489,8 @@ class TaskStreamSession:
                 "element_id": STREAM_ELEMENT_ID,
                 "content": stream_md,
             },
-            *build_session_action_elements(
-                include_new=False,
-                extra_columns=[build_stop_task_column(self.task_id)],
-            ),
+            {"tag": "hr"},
+            self._build_stop_actions_row(),
         ]
         return {
             "schema": "2.0",
@@ -854,6 +919,9 @@ class TaskStreamSession:
             if self._debounce_timer is not None:
                 self._debounce_timer.cancel()
                 self._debounce_timer = None
+            if self._stop_confirm_timer is not None:
+                self._stop_confirm_timer.cancel()
+                self._stop_confirm_timer = None
             elapsed = self.elapsed_sec
             steps_md, step_count = self.format_steps_markdown()
 

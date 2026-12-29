@@ -432,6 +432,7 @@ def _make_cardkit_client(*, cardkit_ok: bool = True):
 
     client.cardkit.v1.card_element.content.return_value = MagicMock(success=lambda: True)
     client.cardkit.v1.card_element.create.return_value = MagicMock(success=lambda: True)
+    client.cardkit.v1.card_element.update.return_value = MagicMock(success=lambda: True)
     client.cardkit.v1.card.settings.return_value = MagicMock(success=lambda: True)
     client.cardkit.v1.card.update.return_value = MagicMock(success=lambda: True)
 
@@ -1221,17 +1222,105 @@ def test_send_card_parses_markdown_only_once_with_and_without_extras(monkeypatch
     assert len(calls) == 1
 
 
-def test_stop_task_button_includes_native_confirm_dialog():
-    """停止任务按钮应配置飞书 Card JSON 2.0 原生 confirm 二次确认弹窗，防止误触。"""
-    from feishu_codex_bridge.feishu import build_stop_task_column
+def test_two_step_stop_confirmation_focuses_continue_and_auto_reverts(monkeypatch):
+    """两段式停止确认：点击停止后原位左置主焦点「继续运行」、右置「确认停止」，支持取消/超时自动收起/确认中止。"""
+    client = _make_cardkit_client(cardkit_ok=True)
+    sess = TaskStreamSession(
+        client,
+        "oc_1",
+        backend_label="Antigravity",
+        task_id="t_two_step",
+        prompt_preview="两段停止测试",
+        config={"streaming_enabled": True},
+    )
+    sess.start()
+    cancel_ev = threading.Event()
+    monkeypatch.setattr(
+        bridge_mod,
+        "_active_task",
+        {
+            "task_id": "t_two_step",
+            "preview": "两段停止测试",
+            "started_at": time.monotonic(),
+            "cancel_event": cancel_ev,
+            "stream_session": sess,
+        },
+    )
 
-    col = build_stop_task_column("t_confirm")
-    btn = col["elements"][0]
-    assert btn["tag"] == "button"
-    assert btn["behaviors"][0]["value"] == {"cmd": "/stop", "task_id": "t_confirm"}
-    assert "confirm" in btn
-    assert "确认" in btn["confirm"]["title"]["content"]
-    assert btn["confirm"]["text"]["content"]
+    # 初始卡片底栏为 /stop_ask（无系统弹窗）
+    init_card = json.loads(client.cardkit.v1.card.create.call_args[0][0].request_body.data)
+    stop_row = init_card["body"]["elements"][-1]
+    assert stop_row["element_id"] == "stop_actions_row"
+    init_btn = stop_row["columns"][0]["elements"][0]
+    assert init_btn["behaviors"][0]["value"] == {"cmd": "/stop_ask", "task_id": "t_two_step"}
+    assert "confirm" not in init_btn
+
+    # 1) 第一次点停止 -> 展开两段式确认，绝不立即中止任务
+    ev_ask = SimpleNamespace(
+        event=SimpleNamespace(
+            operator=SimpleNamespace(open_id="ou_1"),
+            context=SimpleNamespace(open_chat_id="oc_1"),
+            action=SimpleNamespace(value={"cmd": "/stop_ask", "task_id": "t_two_step"}, tag="button", option=""),
+        )
+    )
+    resp_ask = bridge_mod.handle_card_action(ev_ask, {"backend": "agy"}, client)
+    assert not cancel_ev.is_set()
+    assert "确认停止" in resp_ask.toast.content
+
+    # 等待异步局部更新完成并校验按钮布局：左=蓝色主按钮「继续运行」，右=次按钮「确认停止」
+    deadline = time.monotonic() + 2.0
+    while client.cardkit.v1.card_element.update.call_count < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert client.cardkit.v1.card_element.update.call_count >= 1
+    upd_req = client.cardkit.v1.card_element.update.call_args_list[0][0][0]
+    assert upd_req.element_id == "stop_actions_row"
+    confirm_row = json.loads(upd_req.request_body.element)
+    left_btn = confirm_row["columns"][0]["elements"][0]
+    right_btn = confirm_row["columns"][1]["elements"][0]
+    assert left_btn["text"]["content"] == "继续运行"
+    assert left_btn["type"] == "primary_filled"
+    assert left_btn["behaviors"][0]["value"] == {"cmd": "/stop_cancel", "task_id": "t_two_step"}
+    assert right_btn["text"]["content"] == "确认停止"
+    assert right_btn["type"] == "danger"
+    assert right_btn["behaviors"][0]["value"] == {"cmd": "/stop_confirm", "task_id": "t_two_step"}
+
+    # 2) 点左侧「继续运行」-> 恢复单按钮，任务仍不中止
+    ev_cancel = SimpleNamespace(
+        event=SimpleNamespace(
+            operator=SimpleNamespace(open_id="ou_1"),
+            context=SimpleNamespace(open_chat_id="oc_1"),
+            action=SimpleNamespace(value={"cmd": "/stop_cancel", "task_id": "t_two_step"}, tag="button", option=""),
+        )
+    )
+    bridge_mod.handle_card_action(ev_cancel, {"backend": "agy"}, client)
+    deadline = time.monotonic() + 2.0
+    while client.cardkit.v1.card_element.update.call_count < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not cancel_ev.is_set()
+    reverted_row = json.loads(
+        client.cardkit.v1.card_element.update.call_args_list[1][0][0].request_body.element
+    )
+    assert len(reverted_row["columns"]) == 1
+    assert reverted_row["columns"][0]["elements"][0]["behaviors"][0]["value"]["cmd"] == "/stop_ask"
+
+    # 3) 超时自动收起验证
+    sess.set_stop_confirming(True, auto_revert_sec=0.05)
+    deadline = time.monotonic() + 1.0
+    while sess._confirming_stop and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sess._confirming_stop is False
+
+    # 4) 点右侧「确认停止」-> 真正触发 cancel_event
+    ev_confirm = SimpleNamespace(
+        event=SimpleNamespace(
+            operator=SimpleNamespace(open_id="ou_1"),
+            context=SimpleNamespace(open_chat_id="oc_1"),
+            action=SimpleNamespace(value={"cmd": "/stop_confirm", "task_id": "t_two_step"}, tag="button", option=""),
+        )
+    )
+    bridge_mod.handle_card_action(ev_confirm, {"backend": "agy"}, client)
+    assert cancel_ev.is_set()
+    sess.finish("⏹ 任务已手动停止。", title="🤖 测试", status="stopped")
 
 
 def test_preupload_image_failure_recovered_by_retry_does_not_report_error(tmp_path, monkeypatch):
