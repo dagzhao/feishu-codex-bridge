@@ -121,7 +121,7 @@ def test_send_card_uses_schema_2_with_buttons_even_for_plain_text():
     assert body.msg_type == "interactive"
     payload = json.loads(body.content)
     assert payload["schema"] == "2.0"
-    assert payload["config"] == {"update_multi": True, "width_mode": "fill"}
+    assert payload["config"] == {"update_multi": True, "width_mode": "default"}
     assert payload["header"]["title"]["content"] == "🤖 Antigravity 执行结果"
     elements = payload["body"]["elements"]
     assert elements[0] == {"tag": "markdown", "content": "好的，已经完成。"}
@@ -183,7 +183,8 @@ def test_send_chunked_cards_attaches_session_buttons_only_on_last_chunk():
     assert len(sent) > 1
     first = json.loads(sent[0].request_body.content)
     last = json.loads(sent[-1].request_body.content)
-    assert "schema" not in first
+    assert first["schema"] == "2.0"
+    assert all(e.get("tag") != "column_set" for e in first["body"]["elements"])
     assert last["schema"] == "2.0"
     assert last["body"]["elements"][-1]["tag"] == "column_set"
     assert last["body"]["elements"][-1]["columns"][1]["elements"][0]["tag"] == "select_static"

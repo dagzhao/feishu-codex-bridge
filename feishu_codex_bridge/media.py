@@ -161,12 +161,28 @@ def extract_attachments(event: P2ImMessageReceiveV1) -> list[IncomingAttachment]
     elif msg_type == "file":
         _add("file", parsed.get("file_key", ""), parsed.get("file_name", ""))
     elif msg_type == "post":
+        def _collect_files(container: object) -> None:
+            if not isinstance(container, dict):
+                return
+            files = container.get("files")
+            if isinstance(files, list):
+                for fobj in files:
+                    if not isinstance(fobj, dict) or fobj.get("is_folder"):
+                        continue
+                    _add("file", fobj.get("file_key", ""), fobj.get("file_name", ""))
+
+        _collect_files(parsed)
+        for val in parsed.values():
+            _collect_files(val)
         for para in _iter_post_blocks(parsed):
             for el in para:
                 if not isinstance(el, dict):
                     continue
-                if el.get("tag") == "img":
+                tag = el.get("tag")
+                if tag == "img":
                     _add("image", el.get("image_key", ""))
+                elif tag in ("file", "media"):
+                    _add("file", el.get("file_key", ""), el.get("file_name", ""))
     return items
 
 
@@ -517,9 +533,14 @@ def upload_image(client: lark.Client, path: Path) -> str:
     return str(image_key)
 
 
-def send_image(client: lark.Client, chat_id: str, path: Path) -> str:
-    """上传并发送飞书图片消息，返回 image_key。"""
-    image_key = upload_image(client, path)
+def send_image_by_key(
+    client: lark.Client,
+    chat_id: str,
+    image_key: str,
+    *,
+    name: str = "",
+) -> str:
+    """使用已上传的 image_key 直接发送飞书图片消息（避免重复上传，用于卡片降级/云文档兜底）。"""
     content = json.dumps({"image_key": image_key}, ensure_ascii=False)
     req = (
         lark.im.v1.CreateMessageRequest.builder()
@@ -536,8 +557,17 @@ def send_image(client: lark.Client, chat_id: str, path: Path) -> str:
     resp = client.im.v1.message.create(req)
     if not resp.success():
         raise RuntimeError(f"发送图片消息失败 (code={resp.code}): {resp.msg}")
-    LOGGER.info("已发送飞书图片: %s (image_key=%s)", path.name, image_key)
+    if name:
+        LOGGER.info("已发送飞书图片: %s (image_key=%s)", name, image_key)
+    else:
+        LOGGER.info("已按 image_key 发送飞书图片: image_key=%s", image_key)
     return image_key
+
+
+def send_image(client: lark.Client, chat_id: str, path: Path) -> str:
+    """上传并发送飞书图片消息，返回 image_key。"""
+    image_key = upload_image(client, path)
+    return send_image_by_key(client, chat_id, image_key, name=path.name)
 
 
 def upload_file(client: lark.Client, path: Path) -> str:
@@ -594,6 +624,73 @@ def send_file(client: lark.Client, chat_id: str, path: Path) -> str:
     return file_key
 
 
+def cleanup_outbox_paths(
+    paths: Iterable[Path],
+    workdir: str | Path | None = None,
+) -> None:
+    """仅在确认投递完成后，清理位于 `.feishu_outbox/` 内的临时交付文件（用户正式文件绝不删除）。"""
+    if not workdir:
+        return
+    outbox = get_outbox_dir(workdir)
+    for path in paths:
+        if _is_under_dir(path, outbox):
+            try:
+                path.unlink(missing_ok=True)
+                LOGGER.info("已清理临时 outbox 文件: %s", path.name)
+            except OSError:
+                pass
+
+
+def upload_outgoing_images_for_card(
+    client: lark.Client,
+    text: str,
+    workdir: str | Path | None = None,
+    *,
+    exclude_paths: Iterable[Path] = (),
+    max_items: int = DEFAULT_MAX_SEND_PER_REPLY,
+    preextracted: list[OutgoingMedia] | None = None,
+) -> tuple[list[dict], list[Path], list[str]]:
+    """预上传 AI 回复中引用的本机图片用于内嵌进飞书卡片（不在预上传阶段删除 outbox 文件）。
+
+    返回 (images, uploaded_paths, errors)：
+    - images: [{"img_key": ..., "name": ..., "path": ...}, ...]
+    - uploaded_paths: 已成功上传的图片路径（供后续投递确认后再清理 outbox，并避免重复发图）
+    - errors: 上传失败提示列表
+    """
+    items = (
+        preextracted
+        if preextracted is not None
+        else extract_outgoing_media(
+            text,
+            workdir,
+            exclude_paths=exclude_paths,
+            max_items=max_items,
+        )
+    )
+    image_items = [it for it in items if it.kind == "image"]
+    if not image_items:
+        return [], [], []
+
+    images: list[dict] = []
+    uploaded_paths: list[Path] = []
+    errors: list[str] = []
+    for item in image_items:
+        try:
+            image_key = upload_image(client, item.path)
+            images.append(
+                {
+                    "img_key": image_key,
+                    "name": item.path.name,
+                    "path": str(item.path),
+                }
+            )
+            uploaded_paths.append(item.path)
+        except Exception as exc:
+            LOGGER.warning("卡片内嵌图片上传失败: path=%s err=%s", item.path, exc)
+            errors.append(f"{item.path.name}：{exc}")
+    return images, uploaded_paths, errors
+
+
 def send_outgoing_media(
     client: lark.Client,
     chat_id: str,
@@ -602,18 +699,28 @@ def send_outgoing_media(
     *,
     exclude_paths: Iterable[Path] = (),
     max_items: int = DEFAULT_MAX_SEND_PER_REPLY,
+    preextracted: list[OutgoingMedia] | None = None,
 ) -> tuple[list[Path], list[str]]:
     """自动识别并回传 AI 回复中的图片与文件，返回 (已发送路径列表, 失败提示列表)。
 
     若文件位于桥接专属临时目录 `.feishu_outbox/` 内，上传成功后会立即删除；
     其它路径（如用户的发票/病历/项目文件）绝不删除。
     """
-    items = extract_outgoing_media(
-        text,
-        workdir,
-        exclude_paths=exclude_paths,
-        max_items=max_items,
-    )
+    if preextracted is not None:
+        excluded_resolved: set[Path] = set()
+        for ep in exclude_paths:
+            try:
+                excluded_resolved.add(Path(ep).resolve())
+            except OSError:
+                pass
+        items = [it for it in preextracted if it.path not in excluded_resolved][: max(0, max_items)]
+    else:
+        items = extract_outgoing_media(
+            text,
+            workdir,
+            exclude_paths=exclude_paths,
+            max_items=max_items,
+        )
     if not items:
         return [], []
 

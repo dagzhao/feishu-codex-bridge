@@ -22,7 +22,9 @@
   `already in use` → 改 resume；超时绝不回退（会话可能仍在工作中）。
 - **dsh 后端**：headless profile 挂载本地插件 `headless-session`
   （`~/.dsh/profiles/headless/plugins/headless-session.js`），经环境变量
-  `DSH_SESSION_ID` 复用持久化会话；不传时与一次性任务模式一致。
+  `DSH_SESSION_ID` 复用持久化会话（不传时每次新建会话）；传入 `DSH_STREAM_EVENTS=1`
+  时订阅运行时 `session/event` 与 `agent/assistant-stream`，经 `stderr` 实时输出
+  工具步骤与正文增量事件，卡片体验与 `agy` 保持一致。
 
 环境要点：
 - **认证**：launchd 启动的桥接进程拿不到 `~/.zshrc` 里的
@@ -67,14 +69,17 @@
 
 - `feishu_codex_bridge/`：主包
   - `config.py`：配置加载、`claude_bin`/`dsh_bin` 解析、启动自检、日志初始化
-  - `feishu.py`：飞书客户端、消息解析、权限判断、消息发送与卡片渲染
-  - `media.py`：飞书图片与文件（PDF/Office 等）双向收发、`.feishu_inbox` 过期与容量自动清理
+  - `feishu.py`：飞书客户端、消息解析、权限判断、Card JSON 2.0 / CardKit 2.0 卡片与官方 Docx Markdown 转换
+  - `streaming.py`：单卡原位演变、CardKit 2.0 纯事件驱动双元素 Append-Only 打字机（含 patch 降级）与 60s 长任务推送分流
+  - `media.py`：飞书图片与文件（PDF/Office 等）双向收发、卡片内嵌图预上传、`.feishu_inbox` 过期与容量自动清理
   - `backend.py`：后端注册表（claude / dsh / agy 元数据）与统一分派 `run_task`
-  - `claude.py`：调用本机 `claude -p` headless（会话快路径 + 双向回退 + 超时）
-  - `dsh.py`：调用本机 `dsh --profile headless` 执行一次性任务
+  - `claude.py`：调用本机 `claude -p` headless（`stream-json` 实时事件 + 会话快路径 + 双向回退 + 超时/中止）
+  - `dsh.py`：调用本机 `dsh --profile headless` 执行任务（支持 `DSH_STREAM_EVENTS=1` 实时事件流、缩进保真与两段式优雅中止）
+  - `proc.py`：共享子进程组两段式优雅终止工具（先 `SIGTERM` 等待 1.5s，超时再 `SIGKILL` 整组清理）
+  - `agy.py`：调用本机 `agy -p` headless（`stream-json` 实时事件 + `init` 提前落盘会话 + 超时/中止）
   - `sessions.py`：读取 Codex 会话记录的遗留模块（当前未使用，保留参考）
   - `cleanup.py`：DSH 一次性会话清理遗留工具（bridge 不再调度，保留手动使用）
-  - `bridge.py`：消息处理主逻辑、会话映射（按后端分区）、单实例、长连接入口
+  - `bridge.py`：消息处理主逻辑、会话映射（按后端分区）、排队可视化、免锁 `/stop` & `/status`、重启僵尸卡自愈、单实例、长连接入口
 - `tests/`：单元测试（用模拟事件 / 假脚本，不依赖真实飞书服务）
 
 ## 约定

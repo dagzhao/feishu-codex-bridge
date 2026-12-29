@@ -1,7 +1,8 @@
 """调用本机 Claude Code（claude CLI）headless 模式执行任务，把结果回传飞书。
 
-`claude -p <prompt> --output-format json` 以非交互方式处理一条消息，并打印
-最终答复的 JSON（含 result / session_id / is_error / total_cost_usd）。
+- 普通模式：`claude -p --output-format json`
+- 流式模式：`claude -p --output-format stream-json --verbose --include-partial-messages`，
+  实时解析工具调用与文本增量，并支持 `cancel_event` 即时中止。
 
 会话续聊：用 `--session-id <uuid>` 创建 / `--resume <uuid>` 复用持久化会话
 （存 ~/.claude/projects/<工作目录转义>/<uuid>.jsonl），桥接层所有飞书消息
@@ -11,33 +12,30 @@
 桥接进程拿不到），由桥接层通过 config 的 claude_env 注入子进程环境。
 
 备用 key：config 的 claude_env_backup 可配一组备用环境变量；主 key 执行
-失败（非超时）时自动叠加备用环境重试一次（主 token 失效/额度耗尽时自动
-切到备用 key），结果里会明确标注「已切换备用 key」。
+失败（非超时/非取消）时自动叠加备用环境重试一次，结果里会明确标注「已切换备用 key」。
 """
 
+from collections import deque
 import json
 import logging
 import os
 import re
-import signal
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
+from .proc import terminate_process_group
+
 LOGGER = logging.getLogger("feishu_codex_bridge.claude")
 
-# claude CLI 的会话不存在 / 会话 id 被占用 的错误串（用于自动回退重试）。
 _NO_CONVERSATION_RE = re.compile(r"No conversation found with session ID", re.IGNORECASE)
 _ALREADY_IN_USE_RE = re.compile(r"is already in use", re.IGNORECASE)
 
 
 def _claude_projects_dir(workdir: str) -> Path:
-    """claude 会话文件根目录：~/.claude/projects/<转义后的工作目录>/。
-
-    转义规则：每个非 [A-Za-z0-9] 字符替换为一个 ``-``（不折叠）。
-    """
+    """claude 会话文件根目录：~/.claude/projects/<转义后的工作目录>/。"""
     escaped = re.sub(r"[^A-Za-z0-9]", "-", workdir)
     return Path.home() / ".claude" / "projects" / escaped
 
@@ -45,10 +43,7 @@ def _claude_projects_dir(workdir: str) -> Path:
 def session_exists(
     session_id: str, workdir: str, projects_dir: Optional[Path] = None
 ) -> bool:
-    """会话文件是否存在（仅作快路径优化，正确性靠运行时双向回退兜底）。
-
-    任何异常/不确定都返回 False——最多多试一次 create，不会更糟。
-    """
+    """会话文件是否存在（仅作快路径优化，正确性靠运行时双向回退兜底）。"""
     try:
         root = projects_dir if projects_dir is not None else _claude_projects_dir(workdir)
         return (root / f"{session_id}.jsonl").is_file()
@@ -64,13 +59,20 @@ def _build_cmd(
     resume: bool,
     permission_mode: Optional[str],
     model: Optional[str] = None,
+    stream: bool = False,
 ) -> list:
-    """组装 claude 命令行；prompt 放在末尾的 ``--`` 之后。
-
-    ``--`` 终止选项解析：以 ``-`` 开头的指令（如 "-42 是什么"）不会被
-    误当成选项（实测 ``claude -p ... -- -42 xx`` 正常）。
-    """
-    cmd = [claude_bin, "-p", "--output-format", "json"]
+    """组装 claude 命令行；prompt 放在末尾的 ``--`` 之后。"""
+    if stream:
+        cmd = [
+            claude_bin,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]
+    else:
+        cmd = [claude_bin, "-p", "--output-format", "json"]
     if session_id:
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
     if model:
@@ -83,6 +85,11 @@ def _build_cmd(
     return cmd
 
 
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """两段式优雅终止进程组：先 SIGTERM 等待收尾，超时再 SIGKILL 强杀。"""
+    terminate_process_group(proc)
+
+
 def _run_once(
     cmd: list, workdir: str, env: dict, timeout: float
 ) -> tuple:
@@ -91,7 +98,7 @@ def _run_once(
         cmd,
         cwd=workdir,
         env=env,
-        stdin=subprocess.DEVNULL,  # 防止 claude 在管道环境下把 stdin 并入 prompt
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -102,10 +109,7 @@ def _run_once(
     def _kill() -> None:
         if proc.poll() is None:
             state["timed_out"] = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
+            _kill_process_group(proc)
 
     timer = threading.Timer(timeout, _kill)
     timer.daemon = True
@@ -115,6 +119,175 @@ def _run_once(
     finally:
         timer.cancel()
     return proc.returncode, out, err, state["timed_out"]
+
+
+def _emit(on_event: Optional[Callable[[dict], None]], ev: dict) -> None:
+    if not on_event:
+        return
+    try:
+        on_event(ev)
+    except Exception:
+        LOGGER.debug("claude on_event 回调异常", exc_info=True)
+
+
+def _extract_claude_tool_detail(inp: object) -> str:
+    if not isinstance(inp, dict):
+        return ""
+    for key in ("command", "file_path", "path", "pattern", "query", "url", "description"):
+        val = inp.get(key)
+        if val:
+            s = str(val).strip()
+            if key in ("file_path", "path") and "/" in s:
+                s = s.rsplit("/", 1)[-1]
+            return s
+    return ""
+
+
+def _run_stream(
+    cmd: list,
+    workdir: str,
+    env: dict,
+    timeout: float,
+    *,
+    on_event: Optional[Callable[[dict], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[int, Optional[dict], str, str, bool, bool]:
+    """流式运行 claude stream-json，返回 (rc, result_data, partial_text, err, timed_out, cancelled)。"""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=workdir,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
+    stderr_chunks: deque[str] = deque(maxlen=200)
+
+    def _drain_stderr() -> None:
+        if proc.stderr is not None:
+            for line in proc.stderr:
+                stderr_chunks.append(line)
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    state = {"timed_out": False, "cancelled": False}
+    done_ev = threading.Event()
+    kill_lock = threading.Lock()
+    killed = {"done": False}
+
+    def _safe_terminate() -> None:
+        with kill_lock:
+            if killed["done"]:
+                return
+            killed["done"] = True
+        _kill_process_group(proc)
+
+    def _on_timeout() -> None:
+        if proc.poll() is None and not state["cancelled"]:
+            state["timed_out"] = True
+            _safe_terminate()
+
+    timer = threading.Timer(timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    def _watch_cancel() -> None:
+        if cancel_event is None:
+            return
+        while not done_ev.is_set():
+            if cancel_event.wait(timeout=0.25):
+                if proc.poll() is None:
+                    state["cancelled"] = True
+                    _safe_terminate()
+                return
+
+    cancel_thread: Optional[threading.Thread] = None
+    if cancel_event is not None:
+        cancel_thread = threading.Thread(target=_watch_cancel, daemon=True)
+        cancel_thread.start()
+
+    result_data: Optional[dict] = None
+    partial_parts: list[str] = []
+    raw_lines: deque[str] = deque(maxlen=20)
+    seen_tool_ids: set[str] = set()
+
+    try:
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                raw_lines.append(line)
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+
+                etype = ev.get("type")
+                if etype == "stream_event":
+                    inner = ev.get("event") or {}
+                    if isinstance(inner, dict) and inner.get("type") == "content_block_delta":
+                        delta = inner.get("delta") or {}
+                        if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                            chunk = str(delta.get("text") or "")
+                            if chunk:
+                                partial_parts.append(chunk)
+                                _emit(on_event, {"type": "text_delta", "delta": chunk})
+                elif etype == "assistant":
+                    msg = ev.get("message") or {}
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if isinstance(content, list):
+                        for item in content:
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("type") == "tool_use":
+                                tid = str(item.get("id") or "")
+                                if tid and tid in seen_tool_ids:
+                                    continue
+                                if tid:
+                                    seen_tool_ids.add(tid)
+                                tname = str(item.get("name") or "")
+                                detail = _extract_claude_tool_detail(item.get("input"))
+                                _emit(on_event, {"type": "tool_start", "tool": tname, "detail": detail})
+                elif etype == "user":
+                    msg = ev.get("message") or {}
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if isinstance(content, list) and any(
+                        isinstance(it, dict) and it.get("type") == "tool_result" for it in content
+                    ):
+                        _emit(on_event, {"type": "tool_done"})
+                elif etype == "result":
+                    result_data = ev
+                    _emit(on_event, {"type": "result", "turns": ev.get("num_turns")})
+                if cancel_event is not None and cancel_event.is_set():
+                    state["cancelled"] = True
+                    _safe_terminate()
+                    break
+        proc.wait()
+    finally:
+        done_ev.set()
+        timer.cancel()
+        if cancel_thread is not None:
+            cancel_thread.join(timeout=0.5)
+        stderr_thread.join(timeout=0.5)
+
+    partial_text = "".join(partial_parts).strip()
+    if result_data is None and raw_lines:
+        result_data = _parse_result("\n".join(raw_lines))
+    return (
+        proc.returncode,
+        result_data,
+        partial_text,
+        "".join(stderr_chunks),
+        state["timed_out"],
+        state["cancelled"],
+    )
 
 
 def _parse_result(stdout: str) -> Optional[dict]:
@@ -183,26 +356,11 @@ def run_claude(
     backup_env: Optional[dict] = None,
     model: Optional[str] = None,
     on_session_id: Optional[Callable[[str], None]] = None,
+    on_event: Optional[Callable[[dict], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
     **kwargs,
 ) -> str:
-    """运行 claude headless 并返回最终答复文本。
-
-    session_id 非空时：会话文件不存在 → 直接 --session-id 创建；存在 →
-    --resume 续聊。两种方式失败且错误串匹配会话状态问题时自动回退一次
-    （resume 报 "No conversation found" → 改 create；create 报
-    "already in use" → 改 resume）。超时和其它错误一律不回退。
-
-    permission_mode 为 bypassPermissions（默认）时传
-    --dangerously-skip-permissions，其它非空值传 --permission-mode <值>。
-    extra_env 非空时叠加进子进程环境（用于注入 ANTHROPIC_AUTH_TOKEN）。
-    backup_env 非空时作为「备用 key」：主执行失败（非超时）后叠加它重试
-    一次，用于主 token 失效/额度耗尽时自动切换；超时不重试（任务可能
-    仍在执行，重试会重复执行/丢上下文）。
-    model 非空时传 --model（默认留空 = 用 claude CLI 的当前默认模型）。
-
-    progress_interval 保留参数以兼容 run_dsh 的调用签名（claude JSON 模式
-    无事件流，目前只在开始时发一次过程提示）。
-    """
+    """运行 claude headless 并返回最终答复文本。"""
     env = dict(os.environ)
     if extra_env:
         env.update({str(k): str(v) for k, v in extra_env.items()})
@@ -222,11 +380,16 @@ def run_claude(
         session_id=session_id,
         permission_mode=permission_mode,
         model=model,
+        on_event=on_event,
+        cancel_event=cancel_event,
     )
 
-    if result.failed and not result.timed_out and backup_env:
+    if result.failed and not result.timed_out and not result.cancelled and backup_env:
         LOGGER.warning("主 key 执行失败（%s），改用备用 key 重试", result.text[:200])
-        _notify_progress(on_progress, "⚠️ 主 key 执行失败，已自动切换备用 key 重试…")
+        if on_event is not None:
+            _emit(on_event, {"type": "status", "message": "主 key 失败，切换备用 key 重试…"})
+        else:
+            _notify_progress(on_progress, "⚠️ 主 key 执行失败，已自动切换备用 key 重试…")
         env_backup = dict(env)
         env_backup.update({str(k): str(v) for k, v in backup_env.items()})
         retry = _run_attempts(
@@ -239,6 +402,8 @@ def run_claude(
             session_id=session_id,
             permission_mode=permission_mode,
             model=model,
+            on_event=on_event,
+            cancel_event=cancel_event,
         )
         if not retry.failed:
             return "⚠️ 主 key 出错，已自动切换备用 key 完成本次任务：\n\n" + retry.text
@@ -256,6 +421,7 @@ class _AttemptResult(NamedTuple):
     text: str
     failed: bool
     timed_out: bool
+    cancelled: bool = False
 
 
 def _run_attempts(
@@ -269,18 +435,19 @@ def _run_attempts(
     session_id: Optional[str],
     permission_mode: Optional[str],
     model: Optional[str],
+    on_event: Optional[Callable[[dict], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> _AttemptResult:
-    """在同一套子进程环境里跑会话尝试序列（resume/create 互备）。
-
-    返回 (文本, 是否失败, 是否超时)；失败包括退出码非 0 与结果 JSON is_error。
-    """
+    """在同一套子进程环境里跑会话尝试序列（resume/create 互备）。"""
     deadline = time.monotonic() + timeout
     if session_id is None:
-        attempts = [False]  # 无会话模式：与 dsh 的「一次性任务」语义一致
+        attempts = [False]
     elif session_exists(session_id, workdir):
-        attempts = [True, False]  # 先 resume，失败回退 create
+        attempts = [True, False]
     else:
-        attempts = [False, True]  # 先 create（新会话/已重置），撞占用再 resume
+        attempts = [False, True]
+
+    use_stream = on_event is not None or cancel_event is not None
 
     for idx, resume in enumerate(attempts):
         mode = "resume" if resume else "create"
@@ -291,34 +458,63 @@ def _run_attempts(
             resume=resume,
             permission_mode=permission_mode,
             model=model,
+            stream=use_stream,
         )
         LOGGER.info(
-            "调用 Claude Code: %s (session=%s, mode=%s)",
+            "调用 Claude Code: %s (session=%s, mode=%s, stream=%s)",
             prompt[:200],
             session_id or "-",
             mode,
+            use_stream,
         )
         budget = max(5.0, deadline - time.monotonic())
-        if idx == 0:
+        if idx == 0 and not use_stream:
             _notify_progress(on_progress, "🧠 Claude 正在处理…")
-        rc, out, err, timed_out = _run_once(cmd, workdir, env, budget)
 
-        if timed_out:
-            # 超时说明任务可能仍在工作，回退换会话/换 key 等于丢上下文，绝不回退。
-            return _AttemptResult(
-                f"⚠️ Claude 任务超过 {timeout} 秒未完成，已终止。可以换更简单的指令重试。",
-                True,
-                True,
+        if use_stream:
+            rc, data, partial_text, err, timed_out, cancelled = _run_stream(
+                cmd,
+                workdir,
+                env,
+                budget,
+                on_event=on_event,
+                cancel_event=cancel_event,
             )
-
-        if rc == 0:
-            data = _parse_result(out)
-            if data is not None:
-                return _AttemptResult(
-                    _format_result(data), bool(data.get("is_error")), False
+            if cancelled:
+                msg = (
+                    f"⏹ 任务已手动停止。\n\n**已生成的部分内容：**\n{partial_text}"
+                    if partial_text
+                    else "⏹ 任务已手动停止。"
                 )
-            # 非 JSON 输出（理论上不会发生）：原样透传
-            return _AttemptResult(out.strip() or err.strip() or "✅ 处理完成。", False, False)
+                return _AttemptResult(msg, True, False, True)
+            if timed_out:
+                base = f"⚠️ Claude 任务超过 {timeout} 秒未完成，已终止。可以换更简单的指令重试。"
+                if partial_text:
+                    base += f"\n\n**超时前已生成的部分内容：**\n{partial_text}"
+                return _AttemptResult(base, True, True, False)
+            if rc == 0:
+                if data is not None:
+                    return _AttemptResult(
+                        _format_result(data), bool(data.get("is_error")), False, False
+                    )
+                return _AttemptResult(partial_text or err.strip() or "✅ 处理完成。", False, False, False)
+            out = partial_text
+        else:
+            rc, out, err, timed_out = _run_once(cmd, workdir, env, budget)
+            if timed_out:
+                return _AttemptResult(
+                    f"⚠️ Claude 任务超过 {timeout} 秒未完成，已终止。可以换更简单的指令重试。",
+                    True,
+                    True,
+                    False,
+                )
+            if rc == 0:
+                data = _parse_result(out)
+                if data is not None:
+                    return _AttemptResult(
+                        _format_result(data), bool(data.get("is_error")), False, False
+                    )
+                return _AttemptResult(out.strip() or err.strip() or "✅ 处理完成。", False, False, False)
 
         has_next = idx + 1 < len(attempts)
         if has_next and _should_flip(err, tried_resume=resume):
@@ -333,11 +529,11 @@ def _run_attempts(
         detail = (err or "").strip() or (out or "").strip()
         if detail:
             return _AttemptResult(
-                f"❌ Claude 执行失败（退出码 {rc}）：\n{detail[-1500:]}", True, False
+                f"❌ Claude 执行失败（退出码 {rc}）：\n{detail[-1500:]}", True, False, False
             )
-        return _AttemptResult(f"❌ Claude 执行失败（退出码 {rc}），无输出。", True, False)
+        return _AttemptResult(f"❌ Claude 执行失败（退出码 {rc}），无输出。", True, False, False)
 
-    return _AttemptResult("❌ Claude 执行失败：未知错误。", True, False)
+    return _AttemptResult("❌ Claude 执行失败：未知错误。", True, False, False)
 
 
 def _should_flip(err: str, *, tried_resume: bool) -> bool:

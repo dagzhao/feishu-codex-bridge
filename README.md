@@ -156,7 +156,8 @@ cd /Users/zhaojingtao/Documents/feishu-bridge && .venv/bin/python -m pytest
   文件被外部删除时自动回退重建，不会中断对话。
 - **dsh 后端**：沿用 `DSH_SESSION_ID` 环境变量 + 本地插件
   `~/.dsh/profiles/headless/plugins/headless-session.js`（通过
-  `cordis.patch.yml` 注入），会话文件在 `~/.dsh/sessions/`。
+  `cordis.patch.yml` 注入），会话文件在 `~/.dsh/sessions/`；开启流式时自动注入
+  `DSH_STREAM_EVENTS=1` 实时回传工具步骤与正文增量，卡片交互与 `agy` 保持一致。
 - **空闲自动结束会话**：距上次消息超过 `session_idle_timeout_min`（默认 0 =
   不启用）后，下一条消息自动轮换到全新会话 id（旧会话就此结束、上下文清空）；
   未超时则沿用同一会话。

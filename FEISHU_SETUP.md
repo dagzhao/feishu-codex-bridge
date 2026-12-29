@@ -45,6 +45,8 @@
    - `im:message` — 读取用户发给机器人的单聊消息（必须）
    - `im:message:send_as_bot` — 以机器人身份发送消息（必须）
    - `im:resource` — 获取与上传图片/文件资源（收发图片、PDF、Office 文档等必须）
+   - `cardkit:card:write` — CardKit 2.0 流式打字机卡片创建与更新（推荐；未开通会自动降级为 `im.v1.message.patch`）
+   - `docx:document.block:convert` — 官方 Markdown 一键转云文档块（推荐；未开通会自动降级为本地增强解析）
    - `im:chat:readonly` — 读取群信息（可选，群聊白名单才需要）
 3. 每个权限点开通后，状态变为“已开通”。
 

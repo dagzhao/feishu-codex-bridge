@@ -57,6 +57,7 @@ class Backend:
     model_key: Optional[str] = None  # config 里模型名的键（可空；留空 = 用后端默认模型）
     effort_key: Optional[str] = None  # config 里推理深度/思考深度的键（可空）
     supports_session_callback: bool = False  # 是否支持异步/执行后回传 session_id
+    theme_color: str = "blue"  # 飞书卡片默认主题色（可被 config.card_theme_color 覆盖）
 
 
 BACKENDS: dict[str, Backend] = {
@@ -73,6 +74,7 @@ BACKENDS: dict[str, Backend] = {
         backup_env_key="claude_env_backup",
         model_key="claude_model",
         supports_session_callback=False,
+        theme_color="blue",
     ),
     "dsh": Backend(
         name="dsh",
@@ -84,6 +86,7 @@ BACKENDS: dict[str, Backend] = {
         looks_like=_looks_like_dsh_session,
         run=run_dsh,
         supports_session_callback=False,
+        theme_color="carmine",
     ),
     "agy": Backend(
         name="agy",
@@ -98,6 +101,7 @@ BACKENDS: dict[str, Backend] = {
         model_key="agy_model",
         effort_key="agy_effort",
         supports_session_callback=True,
+        theme_color="turquoise",
     ),
 }
 
@@ -123,6 +127,8 @@ def run_task(
     progress_interval: float = 10.0,
     session_id: Optional[str] = None,
     on_session_id: Optional[Callable[[str], None]] = None,
+    on_event: Optional[Callable[[dict], None]] = None,
+    cancel_event=None,
 ) -> str:
     """按后端元数据取配置并执行任务；可执行文件缺失时返回友好文案。"""
     bin_path = config.get(backend.bin_key) or backend.name
@@ -145,6 +151,10 @@ def run_task(
             kwargs["effort"] = effort
     if backend.supports_session_callback and on_session_id is not None:
         kwargs["on_session_id"] = on_session_id
+    if on_event is not None:
+        kwargs["on_event"] = on_event
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
     try:
         return backend.run(
             prompt,

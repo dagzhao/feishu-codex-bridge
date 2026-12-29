@@ -1,5 +1,24 @@
 # 更新记录（Changelog）
 
+## 2026-12-29 — 飞书输出全面升级：Card JSON 2.0、CardKit 流式打字机、双端兼容与长任务全生命周期保障
+
+### 新增与改动
+- **Card JSON 2.0 视觉与手机/电脑双端兼容重构**（`feishu_codex_bridge/feishu.py`、`media.py`）：
+  - 全链路统一为 Card JSON 2.0（`schema: "2.0"`），普通文本卡片采用 `width_mode: "default"` 防桌面过宽，含表格/代码块/折叠面板/多图卡片自动切换 `fill`；底部操作栏统一 `flex_mode: "flow"` + `width: "auto"`，电脑端横排、手机端自动折行不挤压。
+  - 表格改用 Card JSON 2.0 原生 `table` 组件并开启首列冻结（`freeze_first_column: true`），修复代码块内 `|`、行内代码（含双反引号）及转义 `\|` 被误拆列的问题，表格内图片单元格安全渲染且不丢失原图；单卡超出 5 表上限自动降级为原生 Markdown 表格。
+  - 新增语义化顶栏配色（运行中 `indigo` / 正常 `blue` / 预警超时停止 `orange` / 错误 `red` / 云文档 `turquoise`）、首行 `#`/`##` 智能标题提炼（≤22 字防手机挤行）、右上角耗时与状态胶囊（`text_tag_list`）。
+  - 超过 35 行的超长代码块自动收进 `collapsible_panel` 折叠面板；`file://` 死链自动净化为行内代码；内置 28KB / 180 递归组件红线保护与代码块安全分卡（防超长单行递归与 `doc_threshold=0` 死循环）。
+  - 图文一体内嵌：新增 `upload_outgoing_images_for_card()`，正文 `![alt](本地路径)` 原位替换为 `![alt](img_key)`（不误匹配同名远程 URL），非原位图片支持单图 `img` 与多图 `img_combination`（`double` / `triple` / `bisect` / `trisect`）；走云文档/分卡/降级纯文本路径时自动按 `image_key` 补发，确认投递后再清理 `.feishu_outbox/`。
+  - 云文档升级：默认自动转文档阈值保持 `1500` 字，`1200~1500` 字附底部「📄 转存云文档」按需按钮；摘要改为语法安全的首段+章节目录（纯代码/纯表格输出结构化说明）；优先调用飞书官方 `docx/v1/documents/blocks/convert` + `document_block_descendant.create`（自动剥离表格只读 `merge_info`），未开权限时自动降级本地增强版行内富文本+代码语言高亮解析。
+- **CardKit 2.0 纯事件驱动流式打字机与长任务保障**（`feishu_codex_bridge/streaming.py`、`proc.py`、`agy.py`、`claude.py`、`dsh.py`、`bridge.py`）：
+  - 收到消息毫秒级贴 `Typing` Reaction 并在完成后撤销，消灭「收到指令」纯文本刷屏；单聊回复附加 `push_follow_up` 悬浮追问气泡。
+  - 新增 `TaskStreamSession`：纯事件订阅驱动（无空闲定时轮询、无误报阻塞警告），出站网络刷新统一异步派发且不阻塞事件读取线程；已完成步骤以 `insert_before` 动态插入「左置定宽绿勾+耗时 + 右侧原生单行省略」双列组件（零重刷，连续失败达上限自动一次性全量同步防无限重试），下方配轻量灰色 `active_step_md`（不重复展示指令引用）与严格 Append-Only `stream_md`（超 3800 字末尾追加提示并冻结）；优先使用 CardKit 2.0（`streaming_mode: true`），无 `cardkit:card:write` 权限时自动降级 `im.v1.message.patch`；「停止任务」按钮附带飞书原生 `confirm` 二次确认弹窗防误触，并修复图文混发文件（`post.files`）附件解析。
+  - `agy` / `claude` / `dsh` 全后端统一实时事件流与一行行工具轨迹展示（DSH 通过 `headless-session.js` 订阅 `session/event` 与 `agent/assistant-stream` 在 `DSH_STREAM_EVENTS=1` 时向 stderr 输出结构化事件）；各机器人按专属主题色区分顶栏（DSH `carmine` / Antigravity `turquoise` / Claude `blue`，支持 `card_theme_color` 覆盖），完成后在折叠面板保留完整执行轨迹、顶栏展示总耗时；全后端通过 `proc.terminate_process_group()` 实现两段式优雅停止（先 `SIGTERM` 等待 1.5s 收尾，超时再 `SIGKILL` 整组清理）并保留已生成部分正文。
+  - 长任务专项保障：>60s 完成时原进度卡收口为带状态语义图标的紧凑摘要并新发引用回复结果卡以触发手机/电脑推送；支持免锁 `/stop`、`/status` 命令、排队透明化卡片与「取消排队」、超时/停止后「🔄 接着继续」断点续跑，以及服务重启时自动将悬空进度卡更新为中断态并附「🔄 重试原指令」按钮。
+- **配置与测试**：
+  - 同步更新 `config.example.json`、`config.agy.example.json`、`AGENTS.md`。
+  - 新增 `tests/test_feishu_output_v2.py` 覆盖全部新能力。
+
 ## 2026-12-29 — 「历史会话」下拉直达与前 5 个历史会话按时间顺序保留
 
 ### 新增与改动

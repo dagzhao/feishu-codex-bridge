@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
@@ -23,14 +24,31 @@ from lark_oapi.ws import Client as WSClient
 from .backend import BACKENDS, Backend, get_backend, run_task
 from .config import load_config, setup_logging
 from .feishu import (
+    DEFAULT_DOC_BUTTON_THRESHOLD,
+    DEFAULT_DOC_THRESHOLD,
+    _extract_doc_title,
+    _format_duration_tag,
+    add_reaction,
+    build_cancel_queue_column,
+    build_card_header,
     build_lark_client,
+    build_retry_task_column,
+    build_safe_doc_summary,
+    build_session_action_elements,
+    create_feishu_doc,
+    delete_reaction,
     extract_text,
     is_allowed,
     is_allowed_ids,
     open_id_of,
+    patch_interactive_card,
+    push_follow_up,
     send_action_card,
     send_card,
+    send_doc_card,
     send_text,
+    update_cardkit_card,
+    update_cardkit_settings,
 )
 from .media import (
     DEFAULT_MAX_DOWNLOAD_MB,
@@ -39,14 +57,19 @@ from .media import (
     DEFAULT_RETENTION_HOURS,
     build_prompt_with_attachments,
     cleanup_inbox,
+    cleanup_outbox_paths,
     clear_inbox,
     download_event_attachments,
     extract_attachments,
+    extract_outgoing_media,
     format_ack_summary,
     remove_files,
+    send_image_by_key,
     send_outgoing_media,
     start_inbox_cleaner,
+    upload_outgoing_images_for_card,
 )
+from .streaming import TaskStreamSession
 
 LOGGER = logging.getLogger("feishu_codex_bridge")
 
@@ -57,6 +80,7 @@ _MIN_NOTIFY_DOWNTIME_SEC = 15.0
 _STATE_FILE = Path(__file__).resolve().parent.parent / ".bridge_state.json"
 
 _last_chat_id: Optional[str] = None
+_last_chat_persisted: Optional[tuple[Path, str]] = None
 _drop_started_at: Optional[float] = None
 _reconnecting: bool = False
 _warned_long_disconnect: bool = False
@@ -93,6 +117,21 @@ _BEFORE_CMDS = (
     "恢复会话",
 )
 
+_STOP_CMDS = (
+    "/stop",
+    "停止任务",
+    "取消任务",
+    "中止任务",
+    "停止当前任务",
+)
+
+_STATUS_CMDS = (
+    "/status",
+    "任务状态",
+    "当前状态",
+    "查看状态",
+)
+
 _BEFORE_PREFIX_RE = re.compile(r"^/before(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 
 _SESSION_MAP_FILE = Path(__file__).resolve().parent.parent / ".feishu_sessions.json"
@@ -106,6 +145,18 @@ _PID_LOCK_FH = None
 
 _RUN_LOCK = threading.Lock()
 _SESSION_FILE_LOCK = threading.Lock()
+_STATE_FILE_LOCK = threading.Lock()
+_TASK_STATE_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+
+# 当前运行中的任务与排队中的任务（支持免锁 /status、/stop 与排队透明可视化）
+_active_task: Optional[dict] = None
+_queued_tasks: "OrderedDict[str, dict]" = OrderedDict()
+
+# 按需「转存云文档」与重启自愈「重试原指令」的轻量 LRU 缓存
+_DOC_CACHE: "OrderedDict[str, dict]" = OrderedDict()
+_RETRY_CACHE: "OrderedDict[str, dict]" = OrderedDict()
+_MAX_CACHE_ITEMS = 20
 
 
 def set_instance(instance: str = "") -> None:
@@ -118,28 +169,157 @@ def set_instance(instance: str = "") -> None:
     _SESSION_MAP_FILE = base / f".feishu_sessions{suffix}.json"
 
 
+def _load_bridge_state() -> dict:
+    """读取本地状态文件（兼容仅含 last_chat_id 的旧格式）。"""
+    with _STATE_FILE_LOCK:
+        try:
+            data = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+
+def _save_bridge_state(data: dict) -> None:
+    with _STATE_FILE_LOCK:
+        tmp = _STATE_FILE.with_name(f"{_STATE_FILE.name}.tmp.{os.getpid()}")
+        try:
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, _STATE_FILE)
+        except OSError:
+            LOGGER.exception("保存桥接状态失败")
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _load_last_chat_id() -> Optional[str]:
     """读取最近聊天的 chat_id（持久化在本地状态文件）。"""
-    try:
-        data = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
-        return data.get("last_chat_id") or None
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _load_bridge_state().get("last_chat_id") or None
 
 
 def _remember_chat(chat_id: str) -> None:
-    """记录最近聊天的 chat_id，用于连接状态通知。"""
-    global _last_chat_id
+    """记录最近聊天的 chat_id，用于连接状态通知（同一状态文件与 chat_id 跳过重复磁盘读写）。"""
+    global _last_chat_id, _last_chat_persisted
     if not chat_id:
         return
     _last_chat_id = chat_id
+    state_key = (_STATE_FILE, chat_id)
+    if _last_chat_persisted == state_key and _STATE_FILE.exists():
+        return
+    data = _load_bridge_state()
+    if data.get("last_chat_id") != chat_id:
+        data["last_chat_id"] = chat_id
+        _save_bridge_state(data)
+    _last_chat_persisted = state_key
+
+
+def _save_active_card_state(
+    chat_id: str,
+    message_id: Optional[str],
+    card_id: Optional[str],
+    prompt: str,
+    open_id: str = "",
+) -> None:
+    """持久化当前运行中任务的卡片信息，供服务重启时自动自愈，消灭僵尸处理中卡片。"""
+    if not chat_id or (not message_id and not card_id):
+        return
+    data = _load_bridge_state()
+    data["last_chat_id"] = chat_id
+    data["active_card"] = {
+        "chat_id": chat_id,
+        "message_id": message_id or "",
+        "card_id": card_id or "",
+        "prompt": prompt[:2000],
+        "open_id": open_id,
+        "started_at": time.time(),
+    }
+    _save_bridge_state(data)
+
+
+def _clear_active_card_state() -> None:
+    data = _load_bridge_state()
+    if "active_card" in data:
+        data.pop("active_card", None)
+        _save_bridge_state(data)
+
+
+def _cache_doc_payload(title: str, text: str, open_id: str) -> str:
+    key = uuid.uuid4().hex[:10]
+    with _CACHE_LOCK:
+        _DOC_CACHE[key] = {"title": title, "text": text, "open_id": open_id}
+        while len(_DOC_CACHE) > _MAX_CACHE_ITEMS:
+            _DOC_CACHE.popitem(last=False)
+    return key
+
+
+def _get_doc_payload(key: str) -> Optional[dict]:
+    with _CACHE_LOCK:
+        item = _DOC_CACHE.get(key)
+        return dict(item) if item else None
+
+
+def _cache_retry_payload(prompt: str, chat_id: str, open_id: str) -> str:
+    key = uuid.uuid4().hex[:10]
+    with _CACHE_LOCK:
+        _RETRY_CACHE[key] = {"prompt": prompt, "chat_id": chat_id, "open_id": open_id}
+        while len(_RETRY_CACHE) > _MAX_CACHE_ITEMS:
+            _RETRY_CACHE.popitem(last=False)
+    return key
+
+
+def _get_retry_payload(key: str) -> Optional[dict]:
+    with _CACHE_LOCK:
+        item = _RETRY_CACHE.get(key)
+        return dict(item) if item else None
+
+
+def _recover_orphaned_card(client: lark.Client) -> None:
+    """启动自愈：若上次进程重启/崩溃时留有运行中卡片，将其更新为中断态并附重试按钮。"""
+    data = _load_bridge_state()
+    orphan = data.get("active_card")
+    if not isinstance(orphan, dict):
+        return
+    chat_id = str(orphan.get("chat_id") or "")
+    message_id = str(orphan.get("message_id") or "")
+    card_id = str(orphan.get("card_id") or "")
+    prompt = str(orphan.get("prompt") or "").strip()
+    open_id = str(orphan.get("open_id") or "")
+    _clear_active_card_state()
+
+    extra_cols = []
+    if prompt and chat_id:
+        retry_key = _cache_retry_payload(prompt, chat_id, open_id)
+        extra_cols.append(build_retry_task_column(retry_key))
+
+    preview = _clean_session_title(prompt, max_len=40)
+    md = "⚠️ **桥接服务已重启，该任务已中断。**"
+    if preview:
+        md += f"\n\n> 原指令：{preview}"
+    md += "\n\n点击下方按钮可重新执行原指令，或直接发送新消息。"
+    card = {
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "fill", "streaming_mode": False},
+        "header": build_card_header("⚠️ 任务已中断", template="orange"),
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": md},
+                *build_session_action_elements(include_new=False, extra_columns=extra_cols),
+            ]
+        },
+    }
     try:
-        _STATE_FILE.write_text(
-            json.dumps({"last_chat_id": chat_id}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except OSError:
-        LOGGER.exception("保存最近会话失败")
+        updated = False
+        if card_id:
+            update_cardkit_settings(client, card_id, {"streaming_mode": False}, 9998)
+            updated = update_cardkit_card(client, card_id, card, 9999)
+        if not updated and message_id:
+            patch_interactive_card(client, message_id, card)
+    except Exception:
+        LOGGER.exception("恢复中断卡片失败")
 
 
 def _send_notice(client: lark.Client, text: str) -> None:
@@ -185,12 +365,13 @@ def _warn_if_still_down(client: lark.Client) -> None:
 def _mark_processed(message_id: str) -> bool:
     """记录消息 ID；返回 True 表示该消息已处理过（重复投递）。"""
     now = time.time()
-    while _processed_messages and next(iter(_processed_messages.values())) < now - _DEDUPE_TTL_SEC:
-        _processed_messages.popitem(last=False)
-    if message_id in _processed_messages:
-        return True
-    _processed_messages[message_id] = now
-    return False
+    with _CACHE_LOCK:
+        while _processed_messages and next(iter(_processed_messages.values())) < now - _DEDUPE_TTL_SEC:
+            _processed_messages.popitem(last=False)
+        if message_id in _processed_messages:
+            return True
+        _processed_messages[message_id] = now
+        return False
 
 
 def _load_session_map() -> dict:
@@ -895,22 +1076,107 @@ def _format_before_reply(
     return f"{header}\n{details}\n{footer}"
 
 
+def _format_status_reply() -> str:
+    """生成免锁 /status 命令的实时状态报告。"""
+    with _TASK_STATE_LOCK:
+        active = dict(_active_task) if _active_task else None
+        queued = list(_queued_tasks.values())
+
+    if active is None:
+        return "✅ 当前空闲，没有正在执行的任务。"
+
+    elapsed = _format_duration_tag(max(0.0, time.monotonic() - float(active.get("started_at", time.monotonic()))))
+    session = active.get("stream_session")
+    action = getattr(session, "current_action", "") if session is not None else ""
+    step_count = len(getattr(session, "steps", []) or []) if session is not None else 0
+    lines = [
+        f"🔄 **当前有任务正在执行**（已耗时 `{elapsed}`）",
+        f"• 指令：{active.get('preview') or '-'}",
+    ]
+    if action:
+        lines.append(f"• 当前进度：{action}")
+    if step_count:
+        lines.append(f"• 已记录步骤：{step_count} 步")
+    if queued:
+        lines.append(f"• 排队等待中：{len(queued)} 条消息")
+    lines.append("发送 `/stop` 或点击卡片底部「停止任务」可随时中止。")
+    return "\n".join(lines)
+
+
+def _cancel_active_task(expected_task_id: str = "") -> tuple[bool, str]:
+    """中止当前运行中的任务；返回 (是否成功触发停止, 提示文案)。"""
+    with _TASK_STATE_LOCK:
+        active = _active_task
+        if active is None:
+            return False, "当前没有正在执行的任务"
+        if expected_task_id and active.get("task_id") != expected_task_id:
+            return False, "该任务已结束"
+        ev = active.get("cancel_event")
+        if ev is not None:
+            ev.set()
+        return True, "已发送停止指令，正在中止任务…"
+
+
+def _cancel_queued_task(queue_id: str) -> tuple[bool, Optional[dict]]:
+    """取消等待队列中的某条任务；返回 (是否取消成功, 队列项快照)。"""
+    with _TASK_STATE_LOCK:
+        item = _queued_tasks.get(queue_id)
+        if item is None:
+            return False, None
+        ev = item.get("cancel_event")
+        if ev is not None:
+            ev.set()
+        return True, dict(item)
+
+
+def _infer_result_status(result_text: str, *, cancelled: bool = False) -> str:
+    if cancelled:
+        return "stopped"
+    s = (result_text or "").lstrip()
+    if s.startswith("⏹"):
+        return "stopped"
+    if s.startswith("⏱️") or "未完成，已终止" in s[:80]:
+        return "timeout"
+    if s.startswith("❌"):
+        return "error"
+    if s.startswith("⚠️"):
+        return "warning"
+    return "success"
+
+
+def _build_follow_up_suggestions(result_text: str, status: str) -> list[str]:
+    """根据答复状态生成单聊悬浮跟随气泡（短小精悍，点击即发）。"""
+    if status in ("stopped", "timeout"):
+        return ["接着继续完成", "新会话"]
+    if status == "error":
+        return ["重新尝试一次", "新会话"]
+    if len(result_text or "") >= 600:
+        return ["总结成 3 条要点", "展开更多细节", "新会话"]
+    return ["继续展开说明", "新会话"]
+
+
 def handle_commands(
     prompt: str,
     backend: Backend,
     workdir: Optional[str] = None,
     idle_timeout_sec: Optional[float] = None,
 ) -> Optional[str]:
-    """处理会话管理命令；返回回复文本，非命令消息返回 None。
+    """处理会话与任务控制命令；返回回复文本，非命令消息返回 None。
 
     - 「新会话」/ `/new`：把当前会话按时间顺序记入历史（最多保留 5 条）并清空当前
-      会话映射，同时清空该工作区的飞书临时附件缓存，下次对话走全新上下文；旧会话
-      文件由各自后端侧保留，桥接层不删任何会话。
-    - `/before` / 「上一个会话」：在当前会话与前 5 个历史会话之间按时间顺序循环
-      切换（若当前会话已空闲超时尚未轮换，则先重新激活），后续消息继续对应上下文。
+      会话映射，同时清空该工作区的飞书临时附件缓存，下次对话走全新上下文。
+    - `/before` / 「上一个会话」：在当前会话与前 5 个历史会话之间按时间顺序循环切换。
+    - `/stop` / 「停止任务」：免锁中止当前运行中的任务。
+    - `/status` / 「任务状态」：免锁查看当前任务进度与排队情况。
     """
     prompt = prompt.strip()
-    if prompt.lower() in _CLEAR_CMDS:
+    low = prompt.lower()
+    if low in _STOP_CMDS:
+        ok, msg = _cancel_active_task()
+        return f"⏹ {msg}" if ok else f"ℹ️ {msg}。"
+    if low in _STATUS_CMDS:
+        return _format_status_reply()
+    if low in _CLEAR_CMDS:
         _reset_shared_session(backend)
         if workdir:
             clear_inbox(workdir)
@@ -924,16 +1190,340 @@ def handle_commands(
     return None
 
 
+def _execute_prompt(
+    *,
+    client: lark.Client,
+    config: dict,
+    backend: Backend,
+    chat_id: str,
+    open_id: str,
+    prompt: str,
+    title_text: str,
+    ack_summary: str,
+    workdir: str,
+    idle_sec: Optional[float],
+    downloaded_paths: list[Path],
+    media_cfg: dict,
+    user_message_id: str = "",
+    chat_type: str = "",
+) -> None:
+    """执行单轮 AI 任务并走完整飞书卡片生命周期（排队可视化 → 流式/原位更新 → 交付与收尾）。"""
+    global _active_task
+
+    enable_reactions = bool(config.get("enable_reactions", True))
+    streaming_enabled = bool(config.get("streaming_enabled", True))
+    embed_images = bool(config.get("embed_images_in_card", True))
+    enable_follow_up = bool(config.get("enable_follow_up", True))
+
+    reaction_id: Optional[str] = None
+    if enable_reactions and user_message_id and hasattr(client, "im"):
+        reaction_id = add_reaction(client, user_message_id, "Typing")
+
+    # 兼容：仅在显式关闭流式和 Reaction 时才发送旧版纯文本“收到指令”
+    if not streaming_enabled and not enable_reactions:
+        send_text(client, chat_id, f"🧠 收到指令，{backend.label} 开始处理：\n{ack_summary}")
+
+    # 1) 尝试获取全局串行锁；若被占用则展示「⏳ 排队中」卡片并允许随时取消排队
+    queue_id = ""
+    queued_msg_id: Optional[str] = None
+    queue_cancel = threading.Event()
+    acquired = _RUN_LOCK.acquire(blocking=False)
+
+    if not acquired:
+        queue_id = uuid.uuid4().hex[:10]
+        with _TASK_STATE_LOCK:
+            front = dict(_active_task) if _active_task else None
+            _queued_tasks[queue_id] = {
+                "queue_id": queue_id,
+                "preview": ack_summary,
+                "cancel_event": queue_cancel,
+                "chat_id": chat_id,
+                "message_id": "",
+            }
+            pos = len(_queued_tasks)
+
+        front_desc = ""
+        if front:
+            front_elapsed = _format_duration_tag(
+                max(0.0, time.monotonic() - float(front.get("started_at", time.monotonic())))
+            )
+            front_desc = f"\n前方任务「{front.get('preview') or '处理中'}」已运行 `{front_elapsed}`。"
+        if hasattr(client, "im"):
+            queued_msg_id = send_action_card(
+                client,
+                chat_id,
+                f"⏳ **已加入队列（第 {pos} 位）**{front_desc}\n> 你的指令：{ack_summary}",
+                include_new=False,
+                extra_columns=[build_cancel_queue_column(queue_id)],
+                title=f"⏳ {backend.label} 排队中",
+                template="grey",
+                reply_to_message_id=user_message_id,
+            )
+            with _TASK_STATE_LOCK:
+                if queue_id in _queued_tasks and queued_msg_id:
+                    _queued_tasks[queue_id]["message_id"] = queued_msg_id
+
+        try:
+            while not acquired:
+                if queue_cancel.is_set():
+                    if queued_msg_id and hasattr(client, "im"):
+                        patch_interactive_card(
+                            client,
+                            queued_msg_id,
+                            {
+                                "schema": "2.0",
+                                "config": {"update_multi": True, "width_mode": "fill"},
+                                "body": {
+                                    "elements": [
+                                        {
+                                            "tag": "markdown",
+                                            "content": f"✕ 已取消排队：`{ack_summary}`",
+                                        }
+                                    ]
+                                },
+                            },
+                        )
+                    if reaction_id:
+                        delete_reaction(client, user_message_id, reaction_id)
+                    return
+                acquired = _RUN_LOCK.acquire(timeout=0.3)
+        finally:
+            with _TASK_STATE_LOCK:
+                _queued_tasks.pop(queue_id, None)
+
+    task_id = uuid.uuid4().hex[:10]
+    cancel_event = threading.Event()
+    active_task_sid = [""]
+
+    def _on_session_id(sid: str) -> None:
+        sid_str = str(sid or "").strip()
+        if sid_str:
+            active_task_sid[0] = sid_str
+        _update_session_id(backend, sid)
+
+    def _on_session_rotate() -> None:
+        if workdir:
+            clear_inbox(workdir, keep_paths=downloaded_paths)
+
+    def _send_progress(msg: str) -> None:
+        try:
+            send_text(client, chat_id, msg)
+        except Exception:
+            LOGGER.exception("发送过程提示失败")
+
+    theme_color = str(config.get("card_theme_color") or backend.theme_color or "blue")
+    stream_session = TaskStreamSession(
+        client,
+        chat_id,
+        backend_label=backend.label,
+        task_id=task_id,
+        prompt_preview=ack_summary,
+        config=config,
+        reply_to_message_id=user_message_id,
+        existing_message_id=queued_msg_id,
+        on_card_ready=lambda mid, cid: _save_active_card_state(
+            chat_id, mid, cid, prompt, open_id=open_id
+        ),
+        theme_color=theme_color,
+    )
+
+    with _TASK_STATE_LOCK:
+        _active_task = {
+            "task_id": task_id,
+            "preview": ack_summary,
+            "started_at": time.monotonic(),
+            "cancel_event": cancel_event,
+            "stream_session": stream_session,
+        }
+
+    result = ""
+    try:
+        try:
+            stream_session.start()
+            task_sid = _shared_session_id(
+                backend,
+                idle_timeout_sec=idle_sec,
+                on_rotate=_on_session_rotate,
+                title=title_text or ack_summary,
+            )
+            active_task_sid[0] = task_sid
+            result = run_task(
+                backend,
+                config,
+                prompt,
+                workdir=workdir,
+                timeout=int(config.get("task_timeout_sec", 300)),
+                on_progress=_send_progress,
+                progress_interval=float(config.get("progress_interval_sec", 10)),
+                session_id=task_sid,
+                on_session_id=_on_session_id,
+                on_event=stream_session.handle_event if streaming_enabled else None,
+                cancel_event=cancel_event,
+            )
+        finally:
+            with _TASK_STATE_LOCK:
+                if _active_task and _active_task.get("task_id") == task_id:
+                    _active_task = None
+            _clear_active_card_state()
+            if downloaded_paths:
+                if media_cfg["retention_hours"] <= 0:
+                    remove_files(downloaded_paths, workdir=workdir)
+                elif workdir:
+                    cleanup_inbox(
+                        workdir,
+                        max_age_hours=media_cfg["retention_hours"],
+                        max_total_mb=media_cfg["max_inbox_mb"],
+                        keep_paths=downloaded_paths,
+                    )
+    finally:
+        _RUN_LOCK.release()
+
+    try:
+        _backfill_session_title(backend, result, session_id=active_task_sid[0])
+    except Exception:
+        LOGGER.exception("补填会话摘要失败")
+
+    result_status = _infer_result_status(result, cancelled=cancel_event.is_set())
+    history_options = (
+        _list_session_history_options(backend)
+        if config.get("card_session_actions")
+        else None
+    )
+
+    # 2) 全文单次扫描提取出站媒体：图片预上传内嵌进卡片，剩余文件后续直接复用候选列表（避免二次正则扫描）
+    outgoing_candidates = (
+        extract_outgoing_media(
+            result,
+            workdir=workdir,
+            exclude_paths=downloaded_paths,
+            max_items=media_cfg["max_send_per_reply"],
+        )
+        if media_cfg["auto_send"]
+        else []
+    )
+    embedded_images: list[dict] = []
+    uploaded_img_paths: list[Path] = []
+    embed_img_errors: list[str] = []
+    if (
+        outgoing_candidates
+        and embed_images
+        and hasattr(client, "im")
+        and result_status == "success"
+    ):
+        embedded_images, uploaded_img_paths, embed_img_errors = (
+            upload_outgoing_images_for_card(
+                client,
+                result,
+                workdir=workdir,
+                exclude_paths=downloaded_paths,
+                max_items=media_cfg["max_send_per_reply"],
+                preextracted=outgoing_candidates,
+            )
+        )
+
+    # 3) 中长文缓存供按需「📄 转存云文档」按钮使用
+    doc_threshold = int(config.get("doc_threshold", DEFAULT_DOC_THRESHOLD))
+    doc_btn_threshold = int(config.get("doc_button_threshold", DEFAULT_DOC_BUTTON_THRESHOLD))
+    save_doc_key = ""
+    if (
+        result_status == "success"
+        and doc_btn_threshold > 0
+        and doc_btn_threshold <= len(result) <= doc_threshold
+    ):
+        doc_title = _extract_doc_title(result, default=f"🤖 {backend.label} 执行结果")
+        save_doc_key = _cache_doc_payload(doc_title, result, open_id)
+
+    delivery_info: dict = {"images_embedded": False}
+    final_msg_id = stream_session.finish(
+        result,
+        title=f"🤖 {backend.label} 执行结果",
+        open_id=open_id,
+        status=result_status,
+        history_options=history_options,
+        images=embedded_images or None,
+        save_doc_key=save_doc_key,
+        include_continue_button=result_status in ("stopped", "timeout"),
+        send_card_fn=send_card,
+        delivery_info=delivery_info,
+    )
+
+    if reaction_id:
+        delete_reaction(client, user_message_id, reaction_id)
+
+    # 若走了云文档/分卡/卡片降级纯文本路径导致预上传图片未内嵌，用已上传的 image_key 补发，绝不漏图！
+    media_errors: list[str] = list(embed_img_errors)
+    delivered_img_paths: list[Path] = []
+    if embedded_images:
+        if delivery_info.get("images_embedded"):
+            delivered_img_paths = list(uploaded_img_paths)
+        else:
+            for img, path in zip(embedded_images, uploaded_img_paths):
+                try:
+                    send_image_by_key(client, chat_id, img["img_key"])
+                    delivered_img_paths.append(path)
+                except Exception as exc:
+                    LOGGER.warning("补发预上传图片失败: name=%s err=%s", img.get("name"), exc)
+                    media_errors.append(f"{img.get('name', '图片')}：{exc}")
+    if delivered_img_paths:
+        cleanup_outbox_paths(delivered_img_paths, workdir=workdir)
+
+    # 4) 回传剩余的非图片交付文件（PDF / Office / ZIP 等；复用单次扫描结果，已投递图片自动跳过）
+    if media_cfg["auto_send"]:
+        if outgoing_candidates:
+            sent_extra_paths, file_errors = send_outgoing_media(
+                client,
+                chat_id,
+                result,
+                workdir=workdir,
+                exclude_paths=list(downloaded_paths) + uploaded_img_paths,
+                max_items=max(0, media_cfg["max_send_per_reply"] - len(uploaded_img_paths)),
+                preextracted=outgoing_candidates,
+            )
+            # 若预上传失败的图片在重试补发阶段成功送达，过滤掉对应的旧错误提示，避免误报失败
+            if sent_extra_paths and media_errors:
+                sent_names = {p.name for p in sent_extra_paths}
+                media_errors = [
+                    err
+                    for err in media_errors
+                    if not any(err.startswith(f"{name}：") for name in sent_names)
+                ]
+            media_errors.extend(file_errors)
+        if media_errors:
+            send_text(
+                client,
+                chat_id,
+                "⚠️ 部分图片/文件回传失败：\n"
+                + "\n".join(f"- {err}" for err in media_errors[:3])
+                + "\n（如提示权限不足，请在飞书开放平台开通 im:resource 权限并发布新版本。）",
+            )
+
+    # 5) 单聊结尾附加轻量 Follow-up 悬浮追问气泡
+    if (
+        enable_follow_up
+        and chat_type == "p2p"
+        and final_msg_id
+        and final_msg_id != "ok"
+        and hasattr(client, "im")
+    ):
+        push_follow_up(
+            client,
+            final_msg_id,
+            _build_follow_up_suggestions(result, result_status),
+        )
+
+
 def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Client) -> None:
-    chat_id = event.event.message.chat_id or ""
+    msg_obj = event.event.message
+    chat_id = msg_obj.chat_id or ""
+    user_message_id = str(getattr(msg_obj, "message_id", "") or "")
+    chat_type = str(getattr(msg_obj, "chat_type", "") or "")
     text = extract_text(event)
     attachments = extract_attachments(event)
     if not text and not attachments:
-        # 曾经这里直接 return，导致空/不支持消息静默丢失、用户以为机器人挂了
-        msg_type = str(getattr(event.event.message, "message_type", "") or "unknown")
+        msg_type = str(getattr(msg_obj, "message_type", "") or "unknown")
         LOGGER.warning(
             "消息无可读内容，已忽略: message_id=%s type=%s",
-            getattr(event.event.message, "message_id", ""),
+            user_message_id,
             msg_type,
         )
         send_text(
@@ -952,8 +1542,6 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
     open_id = open_id_of(event)
     workdir = config.get("workdir", "")
 
-    # 默认永不因空闲自动轮换（session_idle_timeout_min 配置 > 0 时才按
-    # 分钟数空闲轮换）；只有「新会话」等命令才强制轮换全新上下文。
     idle_min = float(config.get("session_idle_timeout_min", 0) or 0)
     idle_sec = idle_min * 60 if idle_min > 0 else None
 
@@ -963,7 +1551,17 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
         )
         if command_reply is not None:
             LOGGER.info("命令处理: open_id=%s 命令=%s", open_id, text.strip()[:50])
-            send_text(client, chat_id, command_reply)
+            if config.get("card_session_actions") and hasattr(client, "im"):
+                send_action_card(
+                    client,
+                    chat_id,
+                    command_reply,
+                    include_new=text.strip().lower() not in _CLEAR_CMDS,
+                    history_options=_list_session_history_options(backend),
+                    reply_to_message_id=user_message_id,
+                )
+            else:
+                send_text(client, chat_id, command_reply)
             return
 
     is_before, follow_up = _parse_before_command(text)
@@ -1009,99 +1607,24 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
     else:
         prompt = text
     ack_summary = format_ack_summary(text, downloaded)
-
-    send_text(client, chat_id, f"🧠 收到指令，{backend.label} 开始处理：\n{ack_summary}")
-
-    def _send_progress(msg: str) -> None:
-        try:
-            send_text(client, chat_id, msg)
-        except Exception:
-            LOGGER.exception("发送过程提示失败")
-
-    # 所有消息共用同一会话，串行执行避免并发写入互相覆盖上下文。
-    active_task_sid = [""]
-
-    def _on_session_id(sid: str) -> None:
-        sid_str = str(sid or "").strip()
-        if sid_str:
-            active_task_sid[0] = sid_str
-        _update_session_id(backend, sid)
-
     downloaded_paths = [d.path for d in downloaded]
 
-    def _on_session_rotate() -> None:
-        if workdir:
-            clear_inbox(workdir, keep_paths=downloaded_paths)
-
-    with _RUN_LOCK:
-        try:
-            task_sid = _shared_session_id(
-                backend,
-                idle_timeout_sec=idle_sec,
-                on_rotate=_on_session_rotate,
-                title=text or ack_summary,
-            )
-            active_task_sid[0] = task_sid
-            result = run_task(
-                backend,
-                config,
-                prompt,
-                workdir=workdir,
-                timeout=int(config.get("task_timeout_sec", 300)),
-                on_progress=_send_progress,
-                progress_interval=float(config.get("progress_interval_sec", 10)),
-                session_id=task_sid,
-                on_session_id=_on_session_id,
-            )
-        finally:
-            if downloaded_paths:
-                if media_cfg["retention_hours"] <= 0:
-                    remove_files(downloaded_paths, workdir=workdir)
-                elif workdir:
-                    cleanup_inbox(
-                        workdir,
-                        max_age_hours=media_cfg["retention_hours"],
-                        max_total_mb=media_cfg["max_inbox_mb"],
-                        keep_paths=downloaded_paths,
-                    )
-
-    try:
-        _backfill_session_title(backend, result, session_id=active_task_sid[0])
-    except Exception:
-        LOGGER.exception("补填会话摘要失败")
-
-    history_options = (
-        _list_session_history_options(backend)
-        if config.get("card_session_actions")
-        else None
-    )
-    send_card(
-        client,
-        chat_id,
-        result,
-        title=f"🤖 {backend.label} 执行结果",
-        open_id=open_id,
+    _execute_prompt(
+        client=client,
         config=config,
-        history_options=history_options,
+        backend=backend,
+        chat_id=chat_id,
+        open_id=open_id,
+        prompt=prompt,
+        title_text=text,
+        ack_summary=ack_summary,
+        workdir=workdir,
+        idle_sec=idle_sec,
+        downloaded_paths=downloaded_paths,
+        media_cfg=media_cfg,
+        user_message_id=user_message_id,
+        chat_type=chat_type,
     )
-
-    if media_cfg["auto_send"]:
-        _, media_errors = send_outgoing_media(
-            client,
-            chat_id,
-            result,
-            workdir=workdir,
-            exclude_paths=downloaded_paths,
-            max_items=media_cfg["max_send_per_reply"],
-        )
-        if media_errors:
-            send_text(
-                client,
-                chat_id,
-                "⚠️ 部分图片/文件回传失败：\n"
-                + "\n".join(f"- {err}" for err in media_errors[:3])
-                + "\n（如提示权限不足，请在飞书开放平台开通 im:resource 权限并发布新版本。）",
-            )
 
 
 def _toast_response(toast_type: str, content: str) -> P2CardActionTriggerResponse:
@@ -1116,8 +1639,8 @@ def handle_card_action(
 ) -> P2CardActionTriggerResponse:
     """处理消息卡片底部按钮回传事件（card.action.trigger）。
 
-    同步完成毫秒级会话状态更新并立即返回 toast，避免触发飞书 3 秒回调超时；
-    附件清理与状态回执卡片放入后台线程异步发送。
+    同步完成毫秒级状态更新并立即返回 toast，避免触发飞书 3 秒回调超时；
+    耗时操作（云文档生成、断点续跑、重试、附件清理）放入后台线程异步执行。
     """
     ev = getattr(event, "event", None)
     operator = getattr(ev, "operator", None)
@@ -1142,6 +1665,114 @@ def handle_card_action(
     workdir = config.get("workdir", "")
     idle_min = float(config.get("session_idle_timeout_min", 0) or 0)
     idle_sec = idle_min * 60 if idle_min > 0 else None
+
+    if cmd in _STOP_CMDS:
+        task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
+        ok, msg = _cancel_active_task(expected_task_id=task_id)
+        LOGGER.info("卡片停止任务: open_id=%s task_id=%s ok=%s", open_id, task_id, ok)
+        return _toast_response("success" if ok else "info", msg)
+
+    if cmd == "/cancel_queue":
+        qid = str(action_value.get("queue_id") or "") if isinstance(action_value, dict) else ""
+        ok, _ = _cancel_queued_task(qid)
+        LOGGER.info("卡片取消排队: open_id=%s queue_id=%s ok=%s", open_id, qid, ok)
+        return _toast_response("success" if ok else "info", "已取消排队" if ok else "该消息已开始处理或已取消")
+
+    if cmd == "/save_doc":
+        doc_key = str(action_value.get("doc_key") or "") if isinstance(action_value, dict) else ""
+        payload = _get_doc_payload(doc_key)
+        if not payload:
+            return _toast_response("warning", "该回复缓存已过期，无法转存云文档")
+
+        def _do_save_doc() -> None:
+            try:
+                doc_id, doc_url = create_feishu_doc(
+                    client,
+                    payload["title"],
+                    payload["text"],
+                    open_id=open_id or payload.get("open_id", ""),
+                )
+                summary = build_safe_doc_summary(payload["text"])
+                send_doc_card(
+                    client,
+                    chat_id,
+                    doc_url,
+                    payload["title"],
+                    summary,
+                    show_session_actions=bool(config.get("card_session_actions")),
+                    history_options=_list_session_history_options(backend)
+                    if config.get("card_session_actions")
+                    else None,
+                    theme_color=str(config.get("card_theme_color") or backend.theme_color or "turquoise"),
+                )
+                LOGGER.info("按需转存云文档成功: doc_id=%s", doc_id)
+            except Exception as exc:
+                LOGGER.exception("按需转存云文档失败")
+                if chat_id:
+                    send_text(client, chat_id, f"❌ 转存飞书云文档失败：{exc}")
+
+        threading.Thread(target=_do_save_doc, daemon=True).start()
+        return _toast_response("info", "正在生成飞书云文档…")
+
+    if cmd == "/continue":
+        if not chat_id:
+            return _toast_response("error", "无法获取会话信息")
+        continue_prompt = "请接着刚才中断的地方继续完成，并给出完整结果。"
+
+        def _do_continue() -> None:
+            try:
+                _execute_prompt(
+                    client=client,
+                    config=config,
+                    backend=backend,
+                    chat_id=chat_id,
+                    open_id=open_id,
+                    prompt=continue_prompt,
+                    title_text=continue_prompt,
+                    ack_summary="继续未完成任务",
+                    workdir=workdir,
+                    idle_sec=idle_sec,
+                    downloaded_paths=[],
+                    media_cfg=_media_settings(config),
+                    chat_type="p2p",
+                )
+            except Exception as exc:
+                LOGGER.exception("断点续跑失败")
+                send_text(client, chat_id, f"❌ 继续任务失败：{exc}")
+
+        threading.Thread(target=_do_continue, daemon=True).start()
+        return _toast_response("info", "正在沿用当前会话继续执行…")
+
+    if cmd == "/retry":
+        retry_key = str(action_value.get("retry_key") or "") if isinstance(action_value, dict) else ""
+        payload = _get_retry_payload(retry_key)
+        if not payload:
+            return _toast_response("warning", "原指令缓存已过期，请直接重发消息")
+
+        def _do_retry() -> None:
+            try:
+                p = payload["prompt"]
+                _execute_prompt(
+                    client=client,
+                    config=config,
+                    backend=backend,
+                    chat_id=chat_id or payload["chat_id"],
+                    open_id=open_id or payload.get("open_id", ""),
+                    prompt=p,
+                    title_text=p,
+                    ack_summary=format_ack_summary(p, []),
+                    workdir=workdir,
+                    idle_sec=idle_sec,
+                    downloaded_paths=[],
+                    media_cfg=_media_settings(config),
+                    chat_type="p2p",
+                )
+            except Exception as exc:
+                LOGGER.exception("重试原指令失败")
+                send_text(client, chat_id or payload["chat_id"], f"❌ 重试失败：{exc}")
+
+        threading.Thread(target=_do_retry, daemon=True).start()
+        return _toast_response("info", "正在重新执行原指令…")
 
     if cmd in _CLEAR_CMDS:
         _reset_shared_session(backend)
@@ -1337,6 +1968,10 @@ def main(cli_args: Optional[list[str]] = None) -> None:
     ws_client.on_reconnected = _on_reconnected
     if _load_last_chat_id():
         def _send_startup_notice() -> None:
+            try:
+                _recover_orphaned_card(client)
+            except Exception:
+                LOGGER.exception("启动恢复中断卡片失败")
             chat_id = _last_chat_id or _load_last_chat_id()
             if not chat_id:
                 return

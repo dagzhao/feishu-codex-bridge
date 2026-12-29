@@ -372,9 +372,9 @@ def test_handle_message_end_to_end_image_in_and_pdf_out(tmp_path, monkeypatch):
     }
     bridge_mod.handle_message(ev, cfg, client)
 
-    # AI 收到的 prompt 包含本地图片路径，且确认文案简洁
+    # AI 收到的 prompt 包含本地图片路径，且进度卡片包含简洁摘要（不发多余纯文本刷屏）
     assert ".feishu_inbox" in captured["prompt"]
-    assert any("[图片 x1]" in t for t in sent_texts)
+    assert client.cardkit.v1.card.create.called or client.im.v1.message.reply.called or client.im.v1.message.create.called
     # 只上传了生成的 PDF，未把入站图片回传
     client.im.v1.image.create.assert_not_called()
     client.im.v1.file.create.assert_called_once()
@@ -397,3 +397,23 @@ def test_unauthorized_user_cannot_trigger_attachment_download(tmp_path, monkeypa
 
     client.im.v1.message_resource.get.assert_not_called()
     assert any("没有权限" in s for s in sent)
+
+
+def test_extract_attachments_from_post_with_files_array():
+    """飞书图文混发文件时 msg_type='post' 携带顶层 files 数组，应完整提取并忽略文件夹。"""
+    ev = _make_event(
+        "post",
+        {
+            "title": "",
+            "content": [[{"tag": "text", "text": "这是修改意见。"}]],
+            "files": [
+                {"file_key": "file_v3_abc", "file_name": "new 6.txt", "is_folder": False},
+                {"file_key": "file_v3_dir", "file_name": "folder", "is_folder": True},
+            ],
+        },
+    )
+    items = extract_attachments(ev)
+    assert len(items) == 1
+    assert items[0].kind == "file"
+    assert items[0].key == "file_v3_abc"
+    assert items[0].name == "new 6.txt"

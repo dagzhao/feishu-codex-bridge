@@ -100,9 +100,10 @@ def test_send_card_sends_interactive_for_markdown(monkeypatch):
     body = captured["request"]["request_body"]
     assert body.msg_type == "interactive"
     payload = json.loads(body.content)
-    # content 只含 card 对象本身（无 msg_type / card 包装）
+    # content 只含 card 对象本身（无 msg_type / card 包装），统一为 Card JSON 2.0
     assert "msg_type" not in payload
-    assert payload["elements"][0]["tag"] == "markdown"
+    assert payload["schema"] == "2.0"
+    assert payload["body"]["elements"][0]["tag"] == "markdown"
     assert payload["header"]["title"]["content"] == "🤖 DSH 执行结果"
 
 
@@ -507,13 +508,13 @@ def test_handle_message_dispatches_to_backend(monkeypatch):
     assert calls["timeout"] == 42
     assert calls["progress_interval"] == 3
     assert calls["session_id"]  # 固定会话 id 已生成
-    assert any("Claude 开始处理" in t for t in sent_texts)
+    assert sent_texts == []  # 默认不再发送纯文本“收到指令”刷屏
     assert cards and cards[0][0] == "结果文本"
     assert cards[0][1] == "🤖 Claude 执行结果"
 
 
 def test_handle_message_truncates_ack_preview(monkeypatch):
-    """确认提示里的用户消息预览最多显示 20 个字符。"""
+    """兼容模式（关闭流式与 Reaction）确认提示里的用户消息预览最多显示 20 个字符。"""
     import feishu_codex_bridge.bridge as bridge_mod
 
     sent_texts = []
@@ -528,6 +529,8 @@ def test_handle_message_truncates_ack_preview(monkeypatch):
         "backend": "claude",
         "workdir": "/tmp/x",
         "allowed_open_ids": ["ou_test"],
+        "streaming_enabled": False,
+        "enable_reactions": False,
     }
     long_text = "这是一条非常非常长的指令，需要在确认消息里被截断显示" * 10
     bridge_mod.handle_message(make_event(long_text), config, object())
