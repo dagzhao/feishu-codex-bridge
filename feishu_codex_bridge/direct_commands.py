@@ -37,6 +37,13 @@ _TEMP_CMDS = ("/temp", "查温度", "网络温度", "设备温度", "机柜温�
 _POWER_CMDS = ("/power", "查功耗", "poe功耗", "网络功耗", "ap功耗")
 _SCAN2G_CMDS = ("/scan2g", "信道扫描", "扫信道", "2.4g扫描")
 _CLIENTS_CMDS = ("/clients", "在线设备", "在线客户端")
+_RESTART_AGY_CMDS = ("重启agt", "重启agy", "重启antigravity", "/restart-agy", "/restart-agt")
+_RESTART_DSH_CMDS = ("重启dsh", "/restart-dsh")
+
+_BRIDGE_SERVICES = {
+    "agy": ("AGY 飞书桥", "com.antigravity.feishu-bridge"),
+    "dsh": ("DSH 飞书桥", "com.dsh.feishu-bridge"),
+}
 
 _NETLOG_RE = re.compile(
     r"^(?:/netlog|分析网络日志|网络日志分析|分析网络|网络分析|分析日志)(?:\s+(\d{4}-\d{2}-\d{2}))?$",
@@ -129,6 +136,8 @@ def is_direct_command(prompt: str) -> bool:
         or low in _POWER_CMDS
         or low in _SCAN2G_CMDS
         or low in _CLIENTS_CMDS
+        or low in _RESTART_AGY_CMDS
+        or low in _RESTART_DSH_CMDS
     ):
         return True
     return bool(
@@ -149,11 +158,12 @@ def _format_help() -> str:
         "| `网络巡检` | 全网 5 设备状态 + AP 频段 |\n"
         "| `查温度` | OpenWrt / 交换机温度 |\n"
         "| `查功耗` | 6 台 AP PoE 实测功耗 |\n"
-        "| `查无线` | AP 信号巡检（可加 `1F` 等） |\n"
+        "| `查无线` / `无线网络` | AP 信号巡检（可加 `1F` 等） |\n"
         "| `信道扫描` | 2.4G 信道忙闲与干扰 |\n"
         "| `在线设备` | 列出当前在线无线客户端 |\n"
         "| `查设备 IP/MAC` | 查归属 AP / SSID / 信号 |\n"
-        "| `生成YYYYMM发票` | 生成指定年月发票 DOCX+PDF |\n\n"
+        "| `生成YYYYMM发票` | 生成指定年月发票 DOCX+PDF |\n"
+        "| `重启agt` / `重启dsh` | 重启 AGY / DSH 飞书桥 |\n\n"
         "- 会话管理：`新会话` / `/before` / `/status` / `/stop`"
     )
 
@@ -551,11 +561,50 @@ def _cmd_invoice(ym: str) -> str:
     )
 
 
+def _cmd_restart_bridge(target: str, backend: Backend, *, from_hook: bool = False) -> str:
+    display_name, label = _BRIDGE_SERVICES[target]
+    uid = os.getuid()
+    svc = f"gui/{uid}/{label}"
+    # 重启自身桥接进程时延迟 1.2s 后台拉起，确保当前回复卡片先发回飞书
+    is_self = (
+        os.environ.get("XPC_SERVICE_NAME") == label
+        or (not from_hook and backend.name == target)
+    )
+    if is_self:
+        try:
+            subprocess.Popen(
+                ["/bin/sh", "-c", f"sleep 1.2 && /bin/launchctl kickstart -k {svc}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return f"❌ 调度重启 {display_name} 失败：{exc}"
+        return f"🔄 正在重启 **{display_name}**（`{label}`），约 2 秒后恢复连接。"
+
+    try:
+        proc = subprocess.run(
+            ["/bin/launchctl", "kickstart", "-k", svc],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return f"❌ 重启 {display_name} 失败：{exc}"
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return f"❌ 重启 {display_name} 失败：{err[:300]}"
+    return f"✅ 已重启 **{display_name}**（`{label}`）。"
+
+
 def run_direct_command(
     prompt: str,
     backend: Backend,
     *,
     config: Optional[dict] = None,
+    from_hook: bool = False,
 ) -> Optional[str]:
     """若 prompt 命中免模型直通命令则直接执行并返回结果，否则返回 None 交由大模型处理。"""
     text = (prompt or "").strip()
@@ -570,6 +619,10 @@ def run_direct_command(
         agy_bin = resolve_agy_bin(cfg.get("agy_bin")) or "agy"
         primary_model = cfg.get("agy_model") if backend.name == "agy" else None
         return query_usage_direct(agy_bin, primary_model=primary_model)
+    if low in _RESTART_AGY_CMDS:
+        return _cmd_restart_bridge("agy", backend, from_hook=from_hook)
+    if low in _RESTART_DSH_CMDS:
+        return _cmd_restart_bridge("dsh", backend, from_hook=from_hook)
     if low in _INSPECT_CMDS:
         return _cmd_inspect()
     if low in _TEMP_CMDS:

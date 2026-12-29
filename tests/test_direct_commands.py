@@ -30,6 +30,9 @@ def test_is_direct_command_strict_matching():
         "查设备 ae:75:02:54:1f:bb",
         "生成202612发票",
         "/invoice 202612",
+        "重启agt",
+        "重启agy",
+        "重启dsh",
         "快捷命令",
         "/help",
     ):
@@ -113,3 +116,42 @@ def test_power_and_invoice_dispatch(monkeypatch):
     i_out = dc.run_direct_command("生成202612发票", BACKENDS["dsh"])
     assert i_out is not None and "#0011" in i_out
     assert inv_calls == [("invoice-generator", "scripts/make_invoice.py", ["--ym", "202612"])]
+
+
+def test_restart_bridge_cross_and_self(monkeypatch):
+    monkeypatch.delenv("XPC_SERVICE_NAME", raising=False)
+    runs = []
+    popens = []
+
+    class FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        runs.append(cmd)
+        return FakeProc()
+
+    def fake_popen(cmd, **kw):
+        popens.append((cmd, kw.get("start_new_session")))
+        return FakeProc()
+
+    monkeypatch.setattr(dc.subprocess, "run", fake_run)
+    monkeypatch.setattr(dc.subprocess, "Popen", fake_popen)
+
+    # 跨机器人重启（在 DSH 里重启 AGT）→ 同步立即执行
+    r1 = dc.run_direct_command("重启agt", BACKENDS["dsh"])
+    assert r1 and "已重启" in r1 and "com.antigravity.feishu-bridge" in r1
+    assert len(runs) == 1 and "com.antigravity.feishu-bridge" in runs[0][-1]
+    assert not popens
+
+    # 自身重启（在 AGY 里重启 AGT）→ 脱离进程组延迟 1.2s 重启，确保先回发飞书卡片
+    r2 = dc.run_direct_command("重启agt", BACKENDS["agy"])
+    assert r2 and "正在重启" in r2
+    assert len(popens) == 1 and popens[0][1] is True
+    assert "com.antigravity.feishu-bridge" in popens[0][0][-1]
+
+    # Hook 调用（在桌面 App 里重启 AGT）→ 同步立即执行
+    r3 = dc.run_direct_command("重启dsh", BACKENDS["agy"], from_hook=True)
+    assert r3 and "已重启" in r3 and "com.dsh.feishu-bridge" in r3
+    assert len(runs) == 2 and "com.dsh.feishu-bridge" in runs[1][-1]
