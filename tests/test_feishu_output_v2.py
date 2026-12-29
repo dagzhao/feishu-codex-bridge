@@ -1265,7 +1265,7 @@ def test_two_step_stop_confirmation_focuses_continue_and_auto_reverts(monkeypatc
     )
     resp_ask = bridge_mod.handle_card_action(ev_ask, {"backend": "agy"}, client)
     assert not cancel_ev.is_set()
-    assert "确认停止" in resp_ask.toast.content
+    assert resp_ask.toast is None  # 按钮已原地切换，不弹多余 Toast 提示框
 
     # 等待异步局部更新完成并校验按钮布局：左=蓝色主按钮「继续运行」，右=次按钮「确认停止」
     deadline = time.monotonic() + 2.0
@@ -1292,7 +1292,8 @@ def test_two_step_stop_confirmation_focuses_continue_and_auto_reverts(monkeypatc
             action=SimpleNamespace(value={"cmd": "/stop_cancel", "task_id": "t_two_step"}, tag="button", option=""),
         )
     )
-    bridge_mod.handle_card_action(ev_cancel, {"backend": "agy"}, client)
+    resp_cancel = bridge_mod.handle_card_action(ev_cancel, {"backend": "agy"}, client)
+    assert resp_cancel.toast is None  # 取消恢复单按钮也不弹多余 Toast 提示框
     deadline = time.monotonic() + 2.0
     while client.cardkit.v1.card_element.update.call_count < 2 and time.monotonic() < deadline:
         time.sleep(0.02)

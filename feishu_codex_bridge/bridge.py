@@ -1694,13 +1694,13 @@ def handle_card_action(
         task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
         ok, msg = _set_active_task_stop_confirming(True, expected_task_id=task_id)
         LOGGER.info("卡片请求停止确认: open_id=%s task_id=%s ok=%s", open_id, task_id, ok)
-        return _toast_response("info", msg)
+        return P2CardActionTriggerResponse({}) if ok else _toast_response("info", msg)
 
     if cmd == "/stop_cancel":
         task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
         ok, msg = _set_active_task_stop_confirming(False, expected_task_id=task_id)
         LOGGER.info("卡片取消停止: open_id=%s task_id=%s ok=%s", open_id, task_id, ok)
-        return _toast_response("info", msg)
+        return P2CardActionTriggerResponse({}) if ok else _toast_response("info", msg)
 
     if cmd == "/stop_confirm" or cmd in _STOP_CMDS:
         task_id = str(action_value.get("task_id") or "") if isinstance(action_value, dict) else ""
