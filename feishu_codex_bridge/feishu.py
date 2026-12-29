@@ -996,6 +996,7 @@ def _action_button_column(
     return {
         "tag": "column",
         "width": "auto",
+        "vertical_align": "center",
         "elements": [btn],
     }
 
@@ -1020,6 +1021,7 @@ def _session_history_select_column(history_options: list[dict]) -> dict:
     return {
         "tag": "column",
         "width": "auto",
+        "vertical_align": "center",
         "elements": [
             {
                 "tag": "select_static",
@@ -1108,19 +1110,45 @@ def build_session_action_elements(
     extra_columns: list[dict] | None = None,
     element_id: str | None = None,
 ) -> list[dict]:
-    """构造卡片 JSON 2.0 底部的分割线与轻量化操作行（支持手机窄屏自动折行）。"""
-    columns: list[dict] = list(extra_columns or [])
+    """构造卡片底部操作区：任务级按钮独立成行，常驻会话栏（新建对话 + 历史会话）经分割线置底区隔。"""
+    extra_cols: list[dict] = list(extra_columns or [])
+    session_cols: list[dict] = []
     if include_new:
-        columns.append(_session_action_column("新建对话", "/new", "add-chat_outlined"))
+        session_cols.append(_session_action_column("新建对话", "/new", "add-chat_outlined"))
     if history_options:
-        columns.append(_session_history_select_column(history_options))
-    if not columns:
+        session_cols.append(_session_history_select_column(history_options))
+
+    if not extra_cols and not session_cols:
         return []
+
+    elements: list[dict] = []
+    if extra_cols and session_cols:
+        # 任务级动作（打开云文档 / 转存云文档 / 接着继续）在分割线上方，常驻会话栏在分割线下方
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "flow",
+                "horizontal_spacing": "default",
+                "columns": extra_cols,
+            }
+        )
+        session_row: dict = {
+            "tag": "column_set",
+            "flex_mode": "flow",
+            "horizontal_spacing": "default",
+            "columns": session_cols,
+        }
+        if element_id:
+            session_row["element_id"] = element_id
+        elements.extend([{"tag": "hr"}, session_row])
+        return elements
+
+    only_cols = session_cols or extra_cols
     row: dict = {
         "tag": "column_set",
         "flex_mode": "flow",
         "horizontal_spacing": "default",
-        "columns": columns,
+        "columns": only_cols,
     }
     if element_id:
         row["element_id"] = element_id

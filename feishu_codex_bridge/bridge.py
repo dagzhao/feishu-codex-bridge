@@ -1169,14 +1169,14 @@ def _infer_result_status(result_text: str, *, cancelled: bool = False) -> str:
 
 
 def _build_follow_up_suggestions(result_text: str, status: str) -> list[str]:
-    """根据答复状态生成单聊悬浮跟随气泡（短小精悍，点击即发）。"""
+    """根据答复状态生成单聊悬浮跟随气泡（仅内容追问，不混入已常驻卡片底栏的「新会话」）。"""
     if status in ("stopped", "timeout"):
-        return ["接着继续完成", "新会话"]
+        return ["接着继续完成"]
     if status == "error":
-        return ["重新尝试一次", "新会话"]
+        return ["重新尝试一次"]
     if len(result_text or "") >= 600:
-        return ["总结成 3 条要点", "展开更多细节", "新会话"]
-    return ["继续展开说明", "新会话"]
+        return ["总结成 3 条要点", "展开更多细节"]
+    return ["继续展开说明"]
 
 
 def handle_commands(

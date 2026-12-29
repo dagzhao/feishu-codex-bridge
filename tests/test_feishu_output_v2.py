@@ -1369,3 +1369,32 @@ def test_preupload_image_failure_recovered_by_retry_does_not_report_error(tmp_pa
 
     assert client.im.v1.image.create.call_count == 2
     assert not any("回传失败" in t for t in sent_texts)
+
+
+def test_session_controls_separated_from_task_actions_and_follow_ups():
+    """常驻会话栏（新建对话 + 历史会话）应经分割线与任务按钮区隔，且 Follow-up 气泡不重复「新会话」。"""
+    from feishu_codex_bridge.feishu import build_save_doc_column, build_session_action_elements
+
+    elems = build_session_action_elements(
+        include_new=True,
+        history_options=[{"label": "1. 历史会话一", "value": "sid-1"}],
+        extra_columns=[build_save_doc_column("doc_k1")],
+    )
+    # 结构：[任务动作行(转存云文档), hr 分割线, 常驻会话栏(新建对话 + 历史会话)]
+    assert len(elems) == 3
+    assert elems[0]["tag"] == "column_set"
+    assert len(elems[0]["columns"]) == 1
+    assert "转存云文档" in elems[0]["columns"][0]["elements"][0]["text"]["content"]
+    assert elems[1] == {"tag": "hr"}
+    assert elems[2]["tag"] == "column_set"
+    assert len(elems[2]["columns"]) == 2
+    assert elems[2]["columns"][0]["vertical_align"] == "center"
+    assert elems[2]["columns"][1]["vertical_align"] == "center"
+    assert elems[2]["columns"][0]["elements"][0]["text"]["content"] == "新建对话"
+    assert elems[2]["columns"][1]["elements"][0]["placeholder"]["content"] == "历史会话"
+
+    # Follow-up 追问气泡只放内容追问，绝不混入「新会话」
+    for txt, st in [("短答复", "success"), ("长" * 700, "success"), ("停了", "stopped"), ("错", "error")]:
+        sug = bridge_mod._build_follow_up_suggestions(txt, st)
+        assert sug
+        assert all("新会话" not in item and "新建对话" not in item for item in sug)

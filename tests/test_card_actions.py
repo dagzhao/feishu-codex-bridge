@@ -148,13 +148,19 @@ def test_send_doc_card_includes_session_buttons_in_schema_2():
     assert len(sent) == 1
     payload = json.loads(sent[0].request_body.content)
     assert payload["schema"] == "2.0"
-    btn_row = payload["body"]["elements"][-1]
-    assert btn_row["tag"] == "column_set"
-    elems = [c["elements"][0] for c in btn_row["columns"]]
+    body_elems = payload["body"]["elements"]
+    # 任务按钮行（打开飞书文档）在分割线上方，常驻会话栏（新建对话 + 历史会话）在分割线下方
+    doc_row = body_elems[-3]
+    assert doc_row["tag"] == "column_set"
+    assert body_elems[-2] == {"tag": "hr"}
+    session_row = body_elems[-1]
+    assert session_row["tag"] == "column_set"
+
+    doc_btn = doc_row["columns"][0]["elements"][0]
     encoded = "https%3A%2F%2Ffeishu.cn%2Fdocx%2Fdoc_1"
     expected_pc = f"https://applink.feishu.cn/client/web_url/open?mode=appCenter&url={encoded}"
     expected_mobile = f"https://applink.feishu.cn/client/docs/open?url={encoded}"
-    assert elems[0]["behaviors"] == [
+    assert doc_btn["behaviors"] == [
         {
             "type": "open_url",
             "default_url": expected_pc,
@@ -163,9 +169,10 @@ def test_send_doc_card_includes_session_buttons_in_schema_2():
             "ios_url": expected_mobile,
         }
     ]
-    assert elems[1]["behaviors"] == [{"type": "callback", "value": {"cmd": "/new"}}]
-    assert elems[2]["tag"] == "select_static"
-    assert elems[2]["placeholder"]["content"] == "历史会话"
+    session_elems = [c["elements"][0] for c in session_row["columns"]]
+    assert session_elems[0]["behaviors"] == [{"type": "callback", "value": {"cmd": "/new"}}]
+    assert session_elems[1]["tag"] == "select_static"
+    assert session_elems[1]["placeholder"]["content"] == "历史会话"
 
 
 def test_send_chunked_cards_attaches_session_buttons_only_on_last_chunk():
