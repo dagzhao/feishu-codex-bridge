@@ -359,6 +359,7 @@ def test_cooldown_skips_primary_on_next_call_and_recovers_after_usage(mock_run):
 def test_direct_usage_command_in_bridge(monkeypatch):
     """飞书发「配额」在 agy 与 dsh 后端均直通查询，不进入大模型。"""
     from feishu_codex_bridge import bridge as bridge_mod
+    from feishu_codex_bridge import direct_commands as dc_mod
 
     calls = []
 
@@ -366,8 +367,8 @@ def test_direct_usage_command_in_bridge(monkeypatch):
         calls.append({"bin": agy_bin, "model": primary_model})
         return "**Antigravity 剩余配额**\nOK"
 
-    monkeypatch.setattr(bridge_mod, "query_usage_direct", fake_usage)
-    monkeypatch.setattr(bridge_mod, "resolve_agy_bin", lambda cfg_bin=None: cfg_bin or "/fallback/agy")
+    monkeypatch.setattr(dc_mod, "query_usage_direct", fake_usage)
+    monkeypatch.setattr(dc_mod, "resolve_agy_bin", lambda cfg_bin=None: cfg_bin or "/fallback/agy")
 
     reply_agy = bridge_mod.handle_commands(
         "配额",

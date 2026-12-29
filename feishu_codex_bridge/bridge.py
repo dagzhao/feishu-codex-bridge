@@ -21,9 +21,10 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from lark_oapi.ws import Client as WSClient
 
-from .agy import query_usage_direct, select_active_model
+from .agy import select_active_model
 from .backend import BACKENDS, Backend, get_backend, run_task
-from .config import load_config, resolve_agy_bin, setup_logging
+from .config import load_config, setup_logging
+from .direct_commands import is_direct_command, run_direct_command
 from .feishu import (
     DEFAULT_DOC_BUTTON_THRESHOLD,
     DEFAULT_DOC_THRESHOLD,
@@ -132,15 +133,6 @@ _STATUS_CMDS = (
     "任务状态",
     "当前状态",
     "查看状态",
-)
-
-_USAGE_CMDS = (
-    "/usage",
-    "/quota",
-    "配额",
-    "查配额",
-    "额度",
-    "查额度",
 )
 
 _BEFORE_PREFIX_RE = re.compile(r"^/before(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -1205,8 +1197,9 @@ def handle_commands(
     - `/before` / 「上一个会话」：在当前会话与前 5 个历史会话之间按时间顺序循环切换。
     - `/stop` / 「停止任务」：免锁中止当前运行中的任务。
     - `/status` / 「任务状态」：免锁查看当前任务进度与排队情况。
-    - `配额` / `/usage` / `/quota`（全后端通用）：直调 `agy usage --json` 返回 Antigravity 剩余配额，
-      不进模型、零 token；在 `agy` 后端下顺带校准主模型冷却表。
+    - 常用 Skill 免模型直通命令（`配额` / `分析网络` / `网络巡检` / `查温度` / `查功耗` /
+      `查无线` / `信道扫描` / `在线设备` / `查设备 <IP|MAC>` / `生成YYYYMM发票` / `快捷命令`）：
+      直接跑本地脚本，零 token、不带历史包袱。
     """
     prompt = prompt.strip()
     low = prompt.lower()
@@ -1215,11 +1208,9 @@ def handle_commands(
         return f"⏹ {msg}" if ok else f"ℹ️ {msg}。"
     if low in _STATUS_CMDS:
         return _format_status_reply()
-    if low in _USAGE_CMDS:
-        cfg = config or {}
-        agy_bin = resolve_agy_bin(cfg.get("agy_bin")) or "agy"
-        primary_model = cfg.get("agy_model") if backend.name == "agy" else None
-        return query_usage_direct(agy_bin, primary_model=primary_model)
+    direct_reply = run_direct_command(prompt, backend, config=config)
+    if direct_reply is not None:
+        return direct_reply
     if low in _CLEAR_CMDS:
         _reset_shared_session(backend)
         if workdir:
@@ -1596,9 +1587,21 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
     idle_sec = idle_min * 60 if idle_min > 0 else None
 
     if not attachments:
-        command_reply = handle_commands(
-            text, backend, workdir=workdir, idle_timeout_sec=idle_sec, config=config
-        )
+        cmd_reaction: Optional[str] = None
+        if (
+            is_direct_command(text)
+            and bool(config.get("enable_reactions", True))
+            and user_message_id
+            and hasattr(client, "im")
+        ):
+            cmd_reaction = add_reaction(client, user_message_id, "Typing")
+        try:
+            command_reply = handle_commands(
+                text, backend, workdir=workdir, idle_timeout_sec=idle_sec, config=config
+            )
+        finally:
+            if cmd_reaction:
+                delete_reaction(client, user_message_id, cmd_reaction)
         if command_reply is not None:
             LOGGER.info("命令处理: open_id=%s 命令=%s", open_id, text.strip()[:50])
             if config.get("card_session_actions") and hasattr(client, "im"):
