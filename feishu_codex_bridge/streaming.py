@@ -415,13 +415,15 @@ class TaskStreamSession:
         auto_revert_sec: float = STOP_CONFIRM_TIMEOUT_SEC,
     ) -> bool:
         """在进度卡底栏切换「两段式停止确认」状态（主焦点「继续运行」在左，「确认停止」在右）。"""
+        target = bool(confirming)
         with self._lock:
             if self._closed or self._mode == "none":
                 return False
             if self._stop_confirm_timer is not None:
                 self._stop_confirm_timer.cancel()
                 self._stop_confirm_timer = None
-            self._confirming_stop = bool(confirming)
+            prev_confirming = self._confirming_stop
+            self._confirming_stop = target
             if self._confirming_stop and auto_revert_sec > 0:
                 timer = threading.Timer(
                     auto_revert_sec,
@@ -441,23 +443,32 @@ class TaskStreamSession:
                 mode = self._mode
                 card_id = self.card_id
                 message_id = self.message_id
+                current_state = self._confirming_stop
                 action_row = self._build_stop_actions_row()
                 patch_card = (
                     self._build_progress_card(streaming_mode=False)
                     if (mode == "patch" and message_id)
                     else None
                 )
+            ok = False
             if mode == "cardkit" and card_id:
-                return update_cardkit_element(
+                ok = update_cardkit_element(
                     self.client,
                     card_id,
                     STOP_ACTIONS_ELEMENT_ID,
                     action_row,
                     self._next_seq(),
                 )
-            if mode == "patch" and message_id and patch_card is not None:
-                return patch_interactive_card(self.client, message_id, patch_card)
-        return False
+            elif mode == "patch" and message_id and patch_card is not None:
+                ok = patch_interactive_card(self.client, message_id, patch_card)
+            if not ok:
+                with self._lock:
+                    if not self._closed and self._confirming_stop == current_state:
+                        self._confirming_stop = prev_confirming
+                        if self._stop_confirm_timer is not None:
+                            self._stop_confirm_timer.cancel()
+                            self._stop_confirm_timer = None
+            return ok
 
     def _build_progress_card(
         self,

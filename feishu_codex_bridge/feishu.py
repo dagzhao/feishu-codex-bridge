@@ -979,9 +979,8 @@ def _action_button_column(
     *,
     btn_type: str = "text",
     icon_token: str | None = None,
-    confirm: dict | None = None,
 ) -> dict:
-    """构造 Card JSON 2.0 交互按钮列（移动端自动折行，电脑端紧凑横排，支持原生二次确认弹窗）。"""
+    """构造 Card JSON 2.0 交互按钮列（移动端自动折行，电脑端紧凑横排）。"""
     btn: dict = {
         "tag": "button",
         "type": btn_type,
@@ -991,8 +990,6 @@ def _action_button_column(
     }
     if icon_token:
         btn["icon"] = {"tag": "standard_icon", "token": icon_token}
-    if confirm:
-        btn["confirm"] = confirm
     return {
         "tag": "column",
         "width": "auto",
