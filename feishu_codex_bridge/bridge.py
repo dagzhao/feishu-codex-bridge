@@ -21,6 +21,7 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from lark_oapi.ws import Client as WSClient
 
+from .agy import query_usage_direct, select_active_model
 from .backend import BACKENDS, Backend, get_backend, run_task
 from .config import load_config, setup_logging
 from .feishu import (
@@ -131,6 +132,15 @@ _STATUS_CMDS = (
     "任务状态",
     "当前状态",
     "查看状态",
+)
+
+_USAGE_CMDS = (
+    "/usage",
+    "/quota",
+    "配额",
+    "查配额",
+    "额度",
+    "查额度",
 )
 
 _BEFORE_PREFIX_RE = re.compile(r"^/before(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -1186,6 +1196,7 @@ def handle_commands(
     backend: Backend,
     workdir: Optional[str] = None,
     idle_timeout_sec: Optional[float] = None,
+    config: Optional[dict] = None,
 ) -> Optional[str]:
     """处理会话与任务控制命令；返回回复文本，非命令消息返回 None。
 
@@ -1194,6 +1205,8 @@ def handle_commands(
     - `/before` / 「上一个会话」：在当前会话与前 5 个历史会话之间按时间顺序循环切换。
     - `/stop` / 「停止任务」：免锁中止当前运行中的任务。
     - `/status` / 「任务状态」：免锁查看当前任务进度与排队情况。
+    - `配额` / `/usage` / `/quota`（仅 agy 后端）：直调 `agy usage --json` 返回剩余配额，
+      不进模型、零 token，并顺带校准主模型冷却表。
     """
     prompt = prompt.strip()
     low = prompt.lower()
@@ -1202,6 +1215,10 @@ def handle_commands(
         return f"⏹ {msg}" if ok else f"ℹ️ {msg}。"
     if low in _STATUS_CMDS:
         return _format_status_reply()
+    if low in _USAGE_CMDS and backend.name == "agy":
+        cfg = config or {}
+        agy_bin = str(cfg.get(backend.bin_key) or backend.name)
+        return query_usage_direct(agy_bin, primary_model=cfg.get("agy_model"))
     if low in _CLEAR_CMDS:
         _reset_shared_session(backend)
         if workdir:
@@ -1338,6 +1355,11 @@ def _execute_prompt(
             LOGGER.exception("发送过程提示失败")
 
     theme_color = str(config.get("card_theme_color") or backend.theme_color or "blue")
+    initial_model = config.get(backend.model_key) if backend.model_key else ""
+    if backend.name == "agy":
+        initial_model, _ = select_active_model(
+            config.get("agy_model"), config.get("agy_fallback_model")
+        )
     stream_session = TaskStreamSession(
         client,
         chat_id,
@@ -1351,7 +1373,7 @@ def _execute_prompt(
             chat_id, mid, cid, prompt, open_id=open_id
         ),
         theme_color=theme_color,
-        model_label=short_model_name(config.get(backend.model_key) if backend.model_key else ""),
+        model_label=short_model_name(initial_model),
     )
 
     with _TASK_STATE_LOCK:
@@ -1574,7 +1596,7 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
 
     if not attachments:
         command_reply = handle_commands(
-            text, backend, workdir=workdir, idle_timeout_sec=idle_sec
+            text, backend, workdir=workdir, idle_timeout_sec=idle_sec, config=config
         )
         if command_reply is not None:
             LOGGER.info("命令处理: open_id=%s 命令=%s", open_id, text.strip()[:50])

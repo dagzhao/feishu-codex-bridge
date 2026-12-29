@@ -11,6 +11,13 @@ from feishu_codex_bridge.backend import BACKENDS, get_backend, run_task
 from feishu_codex_bridge.config import get_config_path, get_instance_name, resolve_agy_bin
 
 
+@pytest.fixture(autouse=True)
+def _reset_agy_cooldowns():
+    agy.clear_model_cooldown()
+    yield
+    agy.clear_model_cooldown()
+
+
 def test_agy_backend_registered():
     assert "agy" in BACKENDS
     backend = BACKENDS["agy"]
@@ -262,3 +269,111 @@ def test_quota_regex_not_too_broad():
     assert _is_quota_error("no capacity available for model")
     assert not _is_quota_error("file /tmp/x4290.txt not found")
     assert not _is_quota_error("increase capacity of the buffer")
+
+
+def test_parse_reset_seconds_and_cooldown_cap():
+    assert agy._parse_reset_seconds("Resets in 4h16m31s.") == 4 * 3600 + 16 * 60 + 31
+    assert agy._parse_reset_seconds("Resets in 5d 6h") == 5 * 86400 + 6 * 3600
+    assert agy._parse_reset_seconds("no reset info") is None
+
+    # 5 小时限额：精准等待 +30s 缓冲
+    sec_5h = agy.mark_model_cooldown("claude-sonnet-5-5-high", "Resets in 2h10m.")
+    assert sec_5h == 2 * 3600 + 10 * 60 + 30
+
+    # 周限额（5天）：封顶 24 小时，确保每天最多试探一次
+    sec_week = agy.mark_model_cooldown("claude-sonnet-5-5-high", "Resets in 5d 6h.")
+    assert sec_week == agy._MAX_COOLDOWN_SEC
+
+    # 无重置时间：默认 10 分钟
+    sec_def = agy.mark_model_cooldown("claude-sonnet-5-5-high", "429 too many requests")
+    assert sec_def == agy._DEFAULT_COOLDOWN_SEC
+
+
+@patch.object(agy, "_run_once")
+def test_cooldown_skips_primary_on_next_call_and_recovers_after_usage(mock_run):
+    """主模型触发 quota 后，后续调用直接跳过主模型走备用；查配额恢复后立刻解锁。"""
+    seen_models = []
+
+    def fake_run(cmd, workdir, env, timeout):
+        m = cmd[cmd.index("--model") + 1]
+        seen_models.append(m)
+        if m == "claude-sonnet-5-5-high" and len(seen_models) == 1:
+            return (
+                0,
+                json.dumps({
+                    "conversation_id": "cid-cd",
+                    "status": "ERROR",
+                    "error": "5-hour third-party usage limit reached. Resets in 3h20m.",
+                }),
+                "",
+                False,
+            )
+        return (
+            0,
+            json.dumps({"conversation_id": "cid-cd", "status": "SUCCESS", "response": f"ok:{m}"}),
+            "",
+            False,
+        )
+
+    mock_run.side_effect = fake_run
+
+    # 第 1 次：先试 Claude 撞墙 -> 记冷却 -> 切 Gemini
+    r1 = agy.run_agy("q1", "agy", "/tmp", 60, model="claude-sonnet-5-5-high", fallback_model="gemini-4-neon-high")
+    assert r1 == "ok:gemini-4-neon-high"
+    assert seen_models == ["claude-sonnet-5-5-high", "gemini-4-neon-high"]
+
+    # 第 2 次（冷却期内）：不再白撞 Claude，直接走 Gemini
+    r2 = agy.run_agy("q2", "agy", "/tmp", 60, model="claude-sonnet-5-5-high", fallback_model="gemini-4-neon-high")
+    assert r2 == "ok:gemini-4-neon-high"
+    assert seen_models == ["claude-sonnet-5-5-high", "gemini-4-neon-high", "gemini-4-neon-high"]
+
+    # 查配额发现 Claude 桶全部 >0：自动解除冷却
+    note = agy.sync_cooldown_from_usage(
+        {
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": 0.8},
+                                {"window": "weekly", "remaining_fraction": 0.5},
+                            ],
+                        }
+                    ]
+                }
+            },
+        },
+        "claude-sonnet-5-5-high",
+    )
+    assert "解除冷却" in note
+    assert agy.get_model_cooldown_remaining("claude-sonnet-5-5-high") == 0.0
+
+    # 第 3 次：立刻恢复优先用 Claude
+    r3 = agy.run_agy("q3", "agy", "/tmp", 60, model="claude-sonnet-5-5-high", fallback_model="gemini-4-neon-high")
+    assert r3 == "ok:claude-sonnet-5-5-high"
+    assert seen_models[-1] == "claude-sonnet-5-5-high"
+
+
+def test_direct_usage_command_in_bridge(monkeypatch):
+    """飞书发「配额」在 agy 后端直通查询，不进入大模型。"""
+    from feishu_codex_bridge import bridge as bridge_mod
+
+    called = {}
+
+    def fake_usage(agy_bin, *, primary_model=None, timeout=25.0):
+        called["bin"] = agy_bin
+        called["model"] = primary_model
+        return "**Antigravity 剩余配额**\nOK"
+
+    monkeypatch.setattr(bridge_mod, "query_usage_direct", fake_usage)
+    reply = bridge_mod.handle_commands(
+        "配额",
+        BACKENDS["agy"],
+        config={"agy_bin": "/opt/agy", "agy_model": "claude-sonnet-5-5-high"},
+    )
+    assert reply and "Antigravity 剩余配额" in reply
+    assert called == {"bin": "/opt/agy", "model": "claude-sonnet-5-5-high"}
+    # 非 agy 后端不拦截「配额」
+    assert bridge_mod.handle_commands("配额", BACKENDS["dsh"], config={}) is None
