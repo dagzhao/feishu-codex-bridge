@@ -578,8 +578,8 @@ def test_before_restores_session_after_reset(tmp_path, monkeypatch):
     assert bridge_mod._shared_session_id(dsh) == sid1
 
 
-def test_before_cycles_up_to_five_previous_sessions_in_time_order(tmp_path, monkeypatch):
-    """按时间顺序最多保留前 5 个历史会话，连续 /before 循环切换且不破坏原始时间顺序。"""
+def test_before_cycles_up_to_ten_previous_sessions_in_time_order(tmp_path, monkeypatch):
+    """按时间顺序最多保留前 10 个历史会话，连续 /before 循环切换且不破坏原始时间顺序。"""
     import feishu_codex_bridge.bridge as bridge_mod
     from feishu_codex_bridge.backend import get_backend
 
@@ -590,35 +590,42 @@ def test_before_cycles_up_to_five_previous_sessions_in_time_order(tmp_path, monk
     # 没有任何历史时直接 /before
     assert "没有可切换的上一个会话记录" in bridge_mod.handle_commands("/before", claude)
 
-    # 依次建立 7 个会话（时间戳递增）
+    # 依次建立 12 个会话（时间戳递增）
     now = 1_700_000_000.0
     monkeypatch.setattr(bridge_mod.time, "time", lambda: now)
     sids = []
-    for idx in range(1, 8):
+    for idx in range(1, 13):
         now += 60.0
         sid = bridge_mod._shared_session_id(claude, title=f"会话{idx}")
         sids.append(sid)
-        if idx < 7:
+        if idx < 12:
             bridge_mod._reset_shared_session(claude)
 
-    assert len(set(sids)) == 7
-    s1, s2, s3, s4, s5, s6, s7 = sids
+    assert len(set(sids)) == 12
+    s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12 = sids
 
-    # 当前为 S7，previous 按时间由新到旧保留前 5 个 [S6, S5, S4, S3, S2]，最旧的 S1 被淘汰
+    # 当前为 S12，previous 按时间由新到旧保留前 10 个 [S11..S2]，最旧的 S1 被淘汰
     saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
     assert "history" not in saved
-    assert saved["id"] == s7
-    assert [item["id"] for item in saved["previous"]] == [s6, s5, s4, s3, s2]
+    assert saved["id"] == s12
+    assert [item["id"] for item in saved["previous"]] == [
+        s11, s10, s9, s8, s7, s6, s5, s4, s3, s2
+    ]
 
-    # 连续按「上一会话」：S6(2/6) -> S5(3/6) -> S4(4/6) -> S3(5/6) -> S2(6/6) -> S7(1/6) -> S6(2/6)
+    # 连续按「上一会话」：S11(2/11) -> ... -> S2(11/11) -> S12(1/11) -> S11(2/11)
     expected_cycle = [
-        ("/Before", s6, "会话6", "2/6"),
-        ("上一个会话", s5, "会话5", "3/6"),
-        ("上一会话", s4, "会话4", "4/6"),
-        ("/before", s3, "会话3", "5/6"),
-        ("/before", s2, "会话2", "6/6"),
-        ("/before", s7, "会话7", "1/6"),
-        ("/before", s6, "会话6", "2/6"),
+        ("/Before", s11, "会话11", "2/11"),
+        ("上一个会话", s10, "会话10", "3/11"),
+        ("上一会话", s9, "会话9", "4/11"),
+        ("/before", s8, "会话8", "5/11"),
+        ("/before", s7, "会话7", "6/11"),
+        ("/before", s6, "会话6", "7/11"),
+        ("/before", s5, "会话5", "8/11"),
+        ("/before", s4, "会话4", "9/11"),
+        ("/before", s3, "会话3", "10/11"),
+        ("/before", s2, "会话2", "11/11"),
+        ("/before", s12, "会话12", "1/11"),
+        ("/before", s11, "会话11", "2/11"),
     ]
     for cmd, exp_sid, exp_title, exp_pos in expected_cycle:
         now += 5.0
@@ -628,18 +635,20 @@ def test_before_cycles_up_to_five_previous_sessions_in_time_order(tmp_path, monk
         cur = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
         assert cur["id"] == exp_sid
 
-    # 在当前 S6 下发新消息后，S6 成为最新活跃会话，previous 自动恢复按时间由新到旧排序
+    # 在当前 S11 下发新消息后，S11 成为最新活跃会话，previous 自动恢复按时间由新到旧排序
     now += 60.0
-    assert bridge_mod._shared_session_id(claude, title="继续聊会话6") == s6
+    assert bridge_mod._shared_session_id(claude, title="继续聊会话11") == s11
     saved_after_chat = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
     assert "switched_at" not in saved_after_chat
-    assert [item["id"] for item in saved_after_chat["previous"]] == [s7, s5, s4, s3, s2]
+    assert [item["id"] for item in saved_after_chat["previous"]] == [
+        s12, s10, s9, s8, s7, s6, s5, s4, s3, s2
+    ]
 
-    # 再次按 /before，优先切回最新其他会话 S7
+    # 再次按 /before，优先切回最新其他会话 S12
     now += 5.0
     r_next = bridge_mod.handle_commands("/before", claude)
-    assert "会话7" in r_next
-    assert "2/6" in r_next
+    assert "会话12" in r_next
+    assert "2/11" in r_next
 
 
 def test_session_title_locks_first_message_and_backfills_from_reply_when_placeholder(
@@ -736,10 +745,10 @@ def test_handle_message_sends_card_even_if_backfill_fails(tmp_path, monkeypatch)
     assert cards == ["最终执行结果"]
 
 
-def test_before_cycles_five_sessions_after_new_and_preserves_order_on_mid_cycle_new(
+def test_before_cycles_ten_sessions_after_new_and_preserves_order_on_mid_cycle_new(
     tmp_path, monkeypatch
 ):
-    """/new 后仅剩前 5 个历史会话可循环；切换中途再 /new 仍按真实时间保留最新 5 个。"""
+    """/new 后仅剩前 10 个历史会话可循环；切换中途再 /new 仍按真实时间保留最新 10 个。"""
     import feishu_codex_bridge.bridge as bridge_mod
     from feishu_codex_bridge.backend import get_backend
 
@@ -750,28 +759,42 @@ def test_before_cycles_five_sessions_after_new_and_preserves_order_on_mid_cycle_
     now = 1_700_000_000.0
     monkeypatch.setattr(bridge_mod.time, "time", lambda: now)
     sids = []
-    for idx in range(1, 7):
+    for idx in range(1, 12):
         now += 60.0
         sids.append(bridge_mod._shared_session_id(claude, title=f"话题{idx}"))
-        if idx < 6:
+        if idx < 11:
             bridge_mod._reset_shared_session(claude)
 
-    s1, s2, s3, s4, s5, s6 = sids
+    s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11 = sids
 
-    # 切换中途停留在 S4，未发新消息直接点 /new：应按真实时间保留 [S6, S5, S4, S3, S2]（淘汰最旧的 S1）
+    # 切换中途停留在 S9，未发新消息直接点 /new：应按真实时间保留 [S11..S2]（淘汰最旧的 S1）
     now += 10.0
-    bridge_mod.handle_commands("/before", claude)  # -> S5
+    bridge_mod.handle_commands("/before", claude)  # -> S10
     now += 10.0
-    bridge_mod.handle_commands("/before", claude)  # -> S4
+    bridge_mod.handle_commands("/before", claude)  # -> S9
     now += 10.0
     bridge_mod._reset_shared_session(claude)
 
     saved = json.loads(map_file.read_text(encoding="utf-8"))["sessions"]["claude"]
     assert saved["id"] == ""
-    assert [item["id"] for item in saved["previous"]] == [s6, s5, s4, s3, s2]
+    assert [item["id"] for item in saved["previous"]] == [
+        s11, s10, s9, s8, s7, s6, s5, s4, s3, s2
+    ]
 
-    # /new 之后连续按 /before：在 5 个历史会话之间循环 S6(1/5) -> S5(2/5) -> ... -> S2(5/5) -> S6(1/5)
-    expected = [(s6, "1/5"), (s5, "2/5"), (s4, "3/5"), (s3, "4/5"), (s2, "5/5"), (s6, "1/5")]
+    # /new 之后连续按 /before：在 10 个历史会话之间循环 S11(1/10) -> ... -> S2(10/10) -> S11(1/10)
+    expected = [
+        (s11, "1/10"),
+        (s10, "2/10"),
+        (s9, "3/10"),
+        (s8, "4/10"),
+        (s7, "5/10"),
+        (s6, "6/10"),
+        (s5, "7/10"),
+        (s4, "8/10"),
+        (s3, "9/10"),
+        (s2, "10/10"),
+        (s11, "1/10"),
+    ]
     for exp_sid, exp_pos in expected:
         now += 5.0
         reply = bridge_mod.handle_commands("/before", claude)
@@ -781,7 +804,7 @@ def test_before_cycles_five_sessions_after_new_and_preserves_order_on_mid_cycle_
 
 
 def test_before_migrates_legacy_single_previous_and_history_list(tmp_path, monkeypatch):
-    """兼容旧版单条 previous 字典与旧版 history 列表格式，自动迁移为列表并按时间保留前 5 条。"""
+    """兼容旧版单条 previous 字典与旧版 history 列表格式，自动迁移为列表并按时间保留前 10 条。"""
     import feishu_codex_bridge.bridge as bridge_mod
     from feishu_codex_bridge.backend import get_backend
 

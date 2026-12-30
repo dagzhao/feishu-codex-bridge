@@ -141,7 +141,7 @@ _SESSION_MAP_FILE = Path(__file__).resolve().parent.parent / ".feishu_sessions.j
 _SESSIONS_KEY = "sessions"
 _SHARED_SESSION_KEY = "shared"
 _SHARED_ACTIVE_KEY = "shared_active_at"
-_MAX_PREVIOUS_SESSIONS = 5
+_MAX_PREVIOUS_SESSIONS = 10
 
 _PID_FILE = Path(__file__).resolve().parent.parent / ".bridge.pid"
 _PID_LOCK_FH = None
@@ -546,7 +546,7 @@ def _sort_previous_by_time(
 
 
 def _normalize_previous_list(entry: object, backend: Backend) -> list[dict]:
-    """读取后端分区里的历史会话列表（最多 5 条，兼容单条 previous 与旧 history 字段）。"""
+    """读取后端分区里的历史会话列表（最多 10 条，兼容单条 previous 与旧 history 字段）。"""
     if not isinstance(entry, dict):
         return []
     raw = entry.get("previous")
@@ -584,7 +584,7 @@ def _format_session_entry(
     *,
     switched_at: Optional[float] = None,
 ) -> dict:
-    """构造单后端的会话映射条目（当前会话 + 最多 5 个历史会话）。"""
+    """构造单后端的会话映射条目（当前会话 + 最多 10 个历史会话）。"""
     entry: dict = {"id": sid, "active_at": active_at}
     if switched_at is not None:
         entry["switched_at"] = switched_at
@@ -658,7 +658,7 @@ def _shared_session_id(
     """读取（或创建）当前后端共用的固定会话 id。
 
     idle_timeout_sec 非空时：距上次消息超过该时长 → 把旧会话按时间顺序记入
-    previous（最多保留 5 条）并自动轮换到全新会话 id（旧会话结束，并触发
+    previous（最多保留 10 条）并自动轮换到全新会话 id（旧会话结束，并触发
     on_rotate 回调清理临时附件）；未超时 → 沿用并刷新 active_at。为 None 则
     永不因空闲轮换（只有「新会话」命令强制重置）。分区内格式不符当前后端的
     脏数据视为无效并重建。调用方需持有 _RUN_LOCK（同一会话不能并发写）。
@@ -773,7 +773,7 @@ def _update_session_id(backend: Backend, sid: str) -> None:
 
 
 def _reset_shared_session(backend: Backend) -> None:
-    """重置当前后端的共用会话映射（按时间顺序把当前会话记入 previous，最多 5 条）；其它后端分区保留。
+    """重置当前后端的共用会话映射（按时间顺序把当前会话记入 previous，最多 10 条）；其它后端分区保留。
 
     旧会话文件（claude 在 ~/.claude/projects，dsh 在 ~/.dsh/sessions）
     由各自侧管理，桥接层不删任何会话文件。
@@ -803,7 +803,7 @@ def _restore_previous_session(
     backend: Backend,
     idle_timeout_sec: Optional[float] = None,
 ) -> Optional[dict]:
-    """在当前会话与前 5 个历史会话之间按时间顺序循环切换。
+    """在当前会话与前 10 个历史会话之间按时间顺序循环切换。
 
     两种场景自动适配：
     1. 当前会话已超过 idle_timeout_sec（惰性过期，尚未真正轮换）：
@@ -895,7 +895,7 @@ def _restore_previous_session(
 
 
 def _list_session_history_options(backend: Backend) -> list[dict]:
-    """生成卡片「历史会话」下拉单选框的选项列表（按时间由新到旧，最多当前 + 前 5 个）。"""
+    """生成卡片「历史会话」下拉单选框的选项列表（按时间由新到旧，最多当前 + 前 10 个）。"""
     with _SESSION_FILE_LOCK:
         data = _migrate_legacy_map(_load_session_map())
         sessions = data.get(_SESSIONS_KEY) or {}
@@ -1192,9 +1192,9 @@ def handle_commands(
 ) -> Optional[str]:
     """处理会话与任务控制命令；返回回复文本，非命令消息返回 None。
 
-    - 「新会话」/ `/new`：把当前会话按时间顺序记入历史（最多保留 5 条）并清空当前
+    - 「新会话」/ `/new`：把当前会话按时间顺序记入历史（最多保留 10 条）并清空当前
       会话映射，同时清空该工作区的飞书临时附件缓存，下次对话走全新上下文。
-    - `/before` / 「上一个会话」：在当前会话与前 5 个历史会话之间按时间顺序循环切换。
+    - `/before` / 「上一个会话」：在当前会话与前 10 个历史会话之间按时间顺序循环切换。
     - `/stop` / 「停止任务」：免锁中止当前运行中的任务。
     - `/status` / 「任务状态」：免锁查看当前任务进度与排队情况。
     - 常用 Skill 免模型直通命令（`配额` / `分析网络` / `网络巡检` / `查温度` / `查功耗` /

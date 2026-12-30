@@ -299,8 +299,8 @@ def test_handle_card_action_select_static_switches_directly_without_chat_card(
 
     agy = get_backend({"backend": "agy"})
     cids = [
-        f"{i}{i}{i}{i}{i}{i}{i}{i}-1111-4111-8111-111111111111"
-        for i in range(1, 7)
+        f"{i:08x}-1111-4111-8111-111111111111"
+        for i in range(1, 12)
     ]
     for idx, cid in enumerate(cids, start=1):
         now += 60.0
@@ -309,14 +309,14 @@ def test_handle_card_action_select_static_switches_directly_without_chat_card(
         if idx < len(cids):
             bridge_mod._reset_shared_session(agy)
 
-    # 下拉选项按时间由新到旧展示全部 6 个（当前 + 前 5 个）
+    # 下拉选项按时间由新到旧展示全部 11 个（当前 + 前 10 个）
     opts = bridge_mod._list_session_history_options(agy)
     assert [o["value"] for o in opts] == list(reversed(cids))
-    assert opts[0]["label"] == "1. 历史主题6"
-    assert opts[-1]["label"] == "6. 历史主题1"
+    assert opts[0]["label"] == "1. 历史主题11"
+    assert opts[-1]["label"] == "11. 历史主题1"
 
     config = {"backend": "agy", "allowed_open_ids": ["ou_owner"]}
-    # 一步直达最旧的历史会话 1（位次 6/6）
+    # 一步直达最旧的历史会话 1（位次 11/11）
     now += 10.0
     resp = handle_card_action(
         _make_card_event({"cmd": "/switch"}, tag="select_static", option=cids[0], event_id="ev_sel_1"),
@@ -324,7 +324,7 @@ def test_handle_card_action_select_static_switches_directly_without_chat_card(
         object(),
     )
     assert resp.toast.type == "success"
-    assert resp.toast.content == "已切换会话（6/6）\n历史主题1"
+    assert resp.toast.content == "已切换会话（11/11）\n历史主题1"
     assert sent_cards == []
     saved = json.loads((tmp_path / ".feishu_sessions.json").read_text(encoding="utf-8"))["sessions"]["agy"]
     assert saved["id"] == cids[0]
@@ -337,7 +337,7 @@ def test_handle_card_action_select_static_switches_directly_without_chat_card(
         object(),
     )
     assert resp_same.toast.type == "success"
-    assert resp_same.toast.content == "当前已在该会话（6/6）\n历史主题1"
+    assert resp_same.toast.content == "当前已在该会话（11/11）\n历史主题1"
 
     # 选中不存在/已淘汰的旧会话 ID：返回 warning toast
     resp_missing = handle_card_action(
