@@ -136,6 +136,11 @@ _STATUS_CMDS = (
 )
 
 _BEFORE_PREFIX_RE = re.compile(r"^/before(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_EXPLICIT_SEND_RE = re.compile(
+    r"(?:发(?:给|送|我|一下|下|过来|出来|一个)|传(?:给|送|我|一下|下|过来|一个)|"
+    r"分享|send\s+(?:me|the|this|that|it)|share\s+(?:the|this|that|it))",
+    re.IGNORECASE,
+)
 
 _SESSION_MAP_FILE = Path(__file__).resolve().parent.parent / ".feishu_sessions.json"
 _SESSIONS_KEY = "sessions"
@@ -1031,6 +1036,11 @@ def _parse_before_command(prompt: str) -> tuple[bool, str]:
     return False, ""
 
 
+def _is_explicit_send_request(prompt: str) -> bool:
+    """判断用户是否明确要求把已有本地图片/文件发回来（用于允许回传历史档案文件）。"""
+    return bool(prompt and _EXPLICIT_SEND_RE.search(prompt))
+
+
 def _format_before_toast(restored: dict) -> str:
     """生成会话切换卡片交互的 Toast 提示文案（附带最多 20 字会话摘要）。"""
     position = restored.get("position")
@@ -1238,6 +1248,7 @@ def _execute_prompt(
     workdir: str,
     idle_sec: Optional[float],
     downloaded_paths: list[Path],
+    downloaded_hashes: list[str] | tuple[str, ...] = (),
     media_cfg: dict,
     user_message_id: str = "",
     chat_type: str = "",
@@ -1378,6 +1389,7 @@ def _execute_prompt(
         }
 
     result = ""
+    task_started_at = time.time()
     try:
         try:
             stream_session.start()
@@ -1432,11 +1444,15 @@ def _execute_prompt(
     )
 
     # 2) 全文单次扫描提取出站媒体：图片预上传内嵌进卡片，剩余文件后续直接复用候选列表（避免二次正则扫描）
+    allow_existing_media = _is_explicit_send_request(title_text)
+    media_min_mtime = None if allow_existing_media else task_started_at
     outgoing_candidates = (
         extract_outgoing_media(
             result,
             workdir=workdir,
             exclude_paths=downloaded_paths,
+            exclude_hashes=downloaded_hashes,
+            min_mtime=media_min_mtime,
             max_items=media_cfg["max_send_per_reply"],
         )
         if media_cfg["auto_send"]
@@ -1457,6 +1473,8 @@ def _execute_prompt(
                 result,
                 workdir=workdir,
                 exclude_paths=downloaded_paths,
+                exclude_hashes=downloaded_hashes,
+                min_mtime=media_min_mtime,
                 max_items=media_cfg["max_send_per_reply"],
                 preextracted=outgoing_candidates,
             )
@@ -1517,6 +1535,8 @@ def _execute_prompt(
                 result,
                 workdir=workdir,
                 exclude_paths=list(downloaded_paths) + uploaded_img_paths,
+                exclude_hashes=downloaded_hashes,
+                min_mtime=media_min_mtime,
                 max_items=max(0, media_cfg["max_send_per_reply"] - len(uploaded_img_paths)),
                 preextracted=outgoing_candidates,
             )
@@ -1661,6 +1681,7 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
         prompt = text
     ack_summary = format_ack_summary(text, downloaded)
     downloaded_paths = [d.path for d in downloaded]
+    downloaded_hashes = [d.sha256 for d in downloaded if d.sha256]
 
     _execute_prompt(
         client=client,
@@ -1674,6 +1695,7 @@ def handle_message(event: P2ImMessageReceiveV1, config: dict, client: lark.Clien
         workdir=workdir,
         idle_sec=idle_sec,
         downloaded_paths=downloaded_paths,
+        downloaded_hashes=downloaded_hashes,
         media_cfg=media_cfg,
         user_message_id=user_message_id,
         chat_type=chat_type,

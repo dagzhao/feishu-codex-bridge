@@ -5,13 +5,15 @@
    经 `im.v1.message_resource.get` 下载到 `<workdir>/.feishu_inbox/`。
 2. 回传：从 AI 回复文本中提取引用的本机图片与交付类文件（PDF/DOCX/XLSX 等），
    经 `im.v1.image.create` / `im.v1.file.create` 上传并以独立消息发回飞书，
-   自动跳过 `.feishu_inbox/` 避免回传用户刚发来的附件。
+   自动跳过 `.feishu_inbox/`、与本轮入站附件内容哈希相同的副本，以及本次任务
+   开始前已存在的历史档案引用（仅显式要求发送或 `.feishu_outbox/` 交付物例外）。
 3. 清理：启动清扫 + 每次收件清扫 + 后台定时清扫（TTL 过期 + 总容量上限 LRU 淘汰）
    + 新会话/空闲轮换立即清空，确保下载资源不会越积越多。
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -97,6 +99,7 @@ class DownloadedAttachment:
     key: str
     path: Path
     original_name: str = ""
+    sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -284,6 +287,8 @@ def download_attachment(
             pass
         raise
 
+    digest = hashlib.sha256(data).hexdigest()
+
     LOGGER.info(
         "已下载飞书附件: kind=%s key=%s size=%dB -> %s",
         attachment.kind,
@@ -296,6 +301,7 @@ def download_attachment(
         key=attachment.key,
         path=target,
         original_name=raw_name or target.name,
+        sha256=digest,
     )
 
 
@@ -458,26 +464,55 @@ def _is_under_dir(path: Path, directory: Optional[Path]) -> bool:
         return False
 
 
+def _sha256_file(path: Path) -> Optional[str]:
+    """计算本地文件的 SHA-256 十六进制摘要，读取失败时返回 None。"""
+    hasher = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except OSError:
+        return None
+    return hasher.hexdigest()
+
+
 def extract_outgoing_media(
     text: str,
     workdir: str | Path | None = None,
     *,
     exclude_paths: Iterable[Path] = (),
+    exclude_hashes: Iterable[str] = (),
+    min_mtime: float | None = None,
     max_items: int = DEFAULT_MAX_SEND_PER_REPLY,
 ) -> list[OutgoingMedia]:
     """从 AI 回复中按出现顺序提取需要回传飞书的本机图片和交付类文件。
 
-    自动排除 `.feishu_inbox/` 目录及 `exclude_paths` 中的入站附件，避免回传原图/原文件。
+    自动排除 `.feishu_inbox/` 目录、`exclude_paths` 中的入站附件，以及与本轮入站附件
+    内容哈希（SHA-256）完全一致的文件（如复制/改名归档的副本），避免回传原图/原文件；
+    `min_mtime` 非空时仅保留该时间之后修改的文件（`.feishu_outbox/` 交付物除外），
+    避免把 AI 仅作引用/归档说明的历史档案图片重复发回飞书。
     """
     if not text or max_items <= 0:
         return []
 
     wd_path = Path(workdir) if workdir else None
     inbox = get_inbox_dir(wd_path) if wd_path else None
+    outbox = get_outbox_dir(wd_path) if wd_path else None
     excluded: set[Path] = set()
+    excluded_hashes: set[str] = {
+        h.strip().lower() for h in exclude_hashes if isinstance(h, str) and h.strip()
+    }
     for p in exclude_paths:
         try:
-            excluded.add(Path(p).resolve())
+            rp = Path(p).resolve()
+            excluded.add(rp)
+            if rp.is_file():
+                digest = _sha256_file(rp)
+                if digest:
+                    excluded_hashes.add(digest)
         except OSError:
             pass
 
@@ -496,6 +531,24 @@ def extract_outgoing_media(
             continue
         if _is_under_dir(resolved, inbox):
             continue
+        if (
+            min_mtime is not None
+            and not _is_under_dir(resolved, outbox)
+        ):
+            try:
+                if resolved.stat().st_mtime < min_mtime:
+                    LOGGER.debug("跳过本次任务开始前的历史媒体引用: %s", resolved)
+                    seen.add(resolved)
+                    continue
+            except OSError:
+                seen.add(resolved)
+                continue
+        if excluded_hashes:
+            cand_digest = _sha256_file(resolved)
+            if cand_digest and cand_digest in excluded_hashes:
+                LOGGER.debug("跳过与入站附件内容相同的出站媒体: %s", resolved)
+                seen.add(resolved)
+                continue
         seen.add(resolved)
         kind = "image" if resolved.suffix.lower() in IMAGE_EXTS else "file"
         results.append(OutgoingMedia(kind=kind, path=resolved))
@@ -647,6 +700,8 @@ def upload_outgoing_images_for_card(
     workdir: str | Path | None = None,
     *,
     exclude_paths: Iterable[Path] = (),
+    exclude_hashes: Iterable[str] = (),
+    min_mtime: float | None = None,
     max_items: int = DEFAULT_MAX_SEND_PER_REPLY,
     preextracted: list[OutgoingMedia] | None = None,
 ) -> tuple[list[dict], list[Path], list[str]]:
@@ -664,6 +719,8 @@ def upload_outgoing_images_for_card(
             text,
             workdir,
             exclude_paths=exclude_paths,
+            exclude_hashes=exclude_hashes,
+            min_mtime=min_mtime,
             max_items=max_items,
         )
     )
@@ -698,6 +755,8 @@ def send_outgoing_media(
     workdir: str | Path | None = None,
     *,
     exclude_paths: Iterable[Path] = (),
+    exclude_hashes: Iterable[str] = (),
+    min_mtime: float | None = None,
     max_items: int = DEFAULT_MAX_SEND_PER_REPLY,
     preextracted: list[OutgoingMedia] | None = None,
 ) -> tuple[list[Path], list[str]]:
@@ -719,6 +778,8 @@ def send_outgoing_media(
             text,
             workdir,
             exclude_paths=exclude_paths,
+            exclude_hashes=exclude_hashes,
+            min_mtime=min_mtime,
             max_items=max_items,
         )
     if not items:

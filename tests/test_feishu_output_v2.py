@@ -1356,7 +1356,6 @@ def test_preupload_image_failure_recovered_by_retry_does_not_report_error(tmp_pa
     from feishu_codex_bridge import bridge as bridge_mod
 
     img = tmp_path / "chart.png"
-    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
     monkeypatch.setattr(bridge_mod, "_STATE_FILE", tmp_path / ".bridge_state.json")
     monkeypatch.setattr(bridge_mod, "_SESSION_MAP_FILE", tmp_path / ".feishu_sessions.json")
 
@@ -1371,11 +1370,13 @@ def test_preupload_image_failure_recovered_by_retry_does_not_report_error(tmp_pa
 
     sent_texts: list[str] = []
     monkeypatch.setattr(bridge_mod, "send_text", lambda c, cid, txt: sent_texts.append(txt))
-    monkeypatch.setattr(
-        bridge_mod,
-        "run_task",
-        lambda *a, **kw: f"图已生成：{img}",
-    )
+
+    def fake_run_task(*a, **kw):
+        # 模拟 AI 在本次任务中生成图片
+        img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        return f"图已生成：{img}"
+
+    monkeypatch.setattr(bridge_mod, "run_task", fake_run_task)
 
     bridge_mod._execute_prompt(
         client=client,

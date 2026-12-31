@@ -73,7 +73,7 @@
   - `config.py`：配置加载、`claude_bin`/`dsh_bin` 解析、启动自检、日志初始化
   - `feishu.py`：飞书客户端、消息解析、权限判断、Card JSON 2.0 / CardKit 2.0 卡片与官方 Docx Markdown 转换
   - `streaming.py`：单卡原位演变、CardKit 2.0 异步非阻塞流式会话（增量插行流水线步骤 + Append-Only 正文 + 两段式停止确认 + patch 降级）与 60s 长任务推送分流
-  - `media.py`：飞书图片与文件（PDF/Office 等）双向收发、卡片内嵌图预上传、`.feishu_inbox` 过期与容量自动清理
+  - `media.py`：飞书图片与文件（PDF/Office 等）双向收发、卡片内嵌图预上传、按入站哈希/任务时间过滤历史引用、`.feishu_inbox` 过期与容量自动清理
   - `backend.py`：后端注册表（claude / dsh / agy 元数据）与统一分派 `run_task`
   - `claude.py`：调用本机 `claude -p` headless（`stream-json` 实时事件 + 会话快路径 + 双向回退 + 超时/中止）
   - `dsh.py`：调用本机 `dsh --profile headless` 执行任务（支持 `DSH_STREAM_EVENTS=1` 实时事件流、缩进保真与两段式优雅中止）
